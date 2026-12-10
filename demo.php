@@ -1,0 +1,137 @@
+<?php
+/** PureRAG Web Demo — requires PureRAG.php in the same directory. Local/trusted use by default; optional restricted public mode. */
+declare(strict_types=1);
+ini_set('session.use_strict_mode', '1');
+ini_set('session.use_only_cookies', '1');
+session_name('PURE_RAG_DEMO');
+session_set_cookie_params(['httponly'=>true,'samesite'=>'Strict','secure'=>!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off']);
+session_start();
+header('Cache-Control: no-store');
+header('X-Content-Type-Options: nosniff');
+header('Referrer-Policy: no-referrer');
+header('X-Frame-Options: DENY');
+$publicMode = getenv('PURERAG_DEMO_PUBLIC') === '1';
+$allowedUrls = array_values(array_filter(array_map('trim', explode(',', (string)getenv('PURERAG_DEMO_ALLOWED_URLS')))));
+$defaults = ['base_url'=>'','api_key'=>'','model'=>'','context_limit'=>6000,'strict'=>true,'weights'=>['tag'=>15,'title'=>10,'summary'=>5,'content'=>3],'time_bonus'=>10];
+if (!isset($_SESSION['demo'])) $_SESSION['demo']=['csrf'=>bin2hex(random_bytes(32)), 'id'=>bin2hex(random_bytes(24))];
+// Remove legacy saved configuration while retaining the existing database identity.
+unset($_SESSION['demo']['config']);
+$state = $_SESSION['demo'];
+session_write_close();
+function strvalField(array $a, string $k): string { if (!is_string($a[$k]??null)) throw new InvalidArgumentException('欄位格式錯誤：'.$k); return trim($a[$k]); }
+function intField(array $a,string $k,int $min,int $max): int { $v=filter_var($a[$k]??null,FILTER_VALIDATE_INT); if($v===false||$v<$min||$v>$max) throw new InvalidArgumentException('數值超出範圍：'.$k); return $v; }
+function configFrom(array $p, bool $needsLLM): array {
+    global $publicMode, $allowedUrls;
+    $url=$needsLLM?rtrim(strvalField($p,'base_url'),'/'):'';
+    $url=preg_replace('~/chat/completions$~','',$url);
+    $parts=parse_url($url);
+    if ($needsLLM && (!$parts || !in_array(strtolower($parts['scheme']??''),['http','https'],true) || empty($parts['host']) || isset($parts['user'],$parts['pass']) || isset($parts['user']) || isset($parts['query']) || isset($parts['fragment']) || preg_match('/[\x00-\x20\x7f\\\\]/',$url))) throw new InvalidArgumentException('請輸入有效的 HTTP(S) API 網址，例如 http://127.0.0.1:11435/v1');
+    if ($needsLLM && $publicMode && (($parts['scheme']??'')!=='https' || !in_array($url,$allowedUrls,true))) throw new InvalidArgumentException('公開測試模式只允許管理員核准的 HTTPS API 網址。');
+    $key=$needsLLM?strvalField($p,'api_key'):'';
+    if(preg_match('/[\r\n]/',$key)) throw new InvalidArgumentException('API Key 格式錯誤。');
+    $weights=[]; foreach(['tag','title','summary','content'] as $k) $weights[$k]=intField($p,$k,0,100);
+    return ['base_url'=>$url,'api_key'=>$key,'model'=>$needsLLM?strvalField($p,'model'):'','context_limit'=>intField($p,'context_limit',100,500000),'strict'=>!empty($p['strict']),'weights'=>$weights,'time_bonus'=>intField($p,'time_bonus',0,100)];
+}
+function dbPath(string $id): string {
+    // No SQLite database or secrets under the web document directory.
+    $dir=rtrim(sys_get_temp_dir(),'/\\').DIRECTORY_SEPARATOR.'purerag-demo-'.$id;
+    if (!is_dir($dir) && !@mkdir($dir,0700) && !is_dir($dir)) throw new RuntimeException('無法建立暫存知識庫資料夾，請檢查 PHP 暫存目錄權限。');
+    if (is_link($dir)) throw new RuntimeException('不安全的暫存資料夾。');
+    return $dir.DIRECTORY_SEPARATOR.'knowledge.db';
+}
+function engine(array $config, ?string $id=null): PureRAG {
+    $file=__DIR__.'/PureRAG.php';
+    if (!is_file($file)) throw new RuntimeException('找不到 PureRAG.php，請將核心套件放在 demo.php 同一個資料夾。');
+    require_once $file;
+    return new PureRAG($config+['trace'=>true,'database'=>$id===null?null:dbPath($id)]);
+}
+function statusInfo(): array { return ['php'=>PHP_VERSION,'library'=>is_file(__DIR__.'/PureRAG.php'),'sqlite'=>class_exists('PDO')&&in_array('sqlite',PDO::getAvailableDrivers(),true),'curl'=>function_exists('curl_init'),'mbstring'=>function_exists('mb_strlen')]; }
+function documentInput(array $p): array {
+    $d=['content'=>strvalField($p,'content')]; if($d['content']==='') throw new InvalidArgumentException('請輸入文件內容。');
+    foreach(['title','summary','tags'] as $k) { $value=strvalField($p,$k); if($value!=='') $d[$k]=$value; elseif(!empty($p['auto'])) $d['auto_'.$k]=true; else $d[$k]=$k==='title'?null:''; }
+    if (array_key_exists('title',$d) && $d['title']===null) unset($d['title']);
+    return $d;
+}
+if ($_SERVER['REQUEST_METHOD']==='POST') {
+    @set_time_limit(420); // AI metadata may require three sequential requests.
+    header('Content-Type: application/json; charset=utf-8');
+    try {
+        $p=json_decode(file_get_contents('php://input'),true,512,JSON_THROW_ON_ERROR);
+        if(!is_array($p)||!is_string($p['csrf']??null)||!hash_equals($state['csrf'],$p['csrf'])) { http_response_code(403); throw new RuntimeException('工作階段已失效，請重新整理網頁。'); }
+        $action=strvalField($p,'action'); $r=[]; $rag=null;
+        $needsLLM=in_array($action,['models','test','ask','search'],true);
+        if(in_array($action,['add','update'],true) && !empty($p['auto'])) {
+            foreach(['title','summary','tags'] as $k) if(strvalField($p,$k)==='') $needsLLM=true;
+        }
+        $config=$defaults;
+        if(!in_array($action,['list','delete'],true)) {
+            if(!is_array($p['config']??null)) throw new InvalidArgumentException('缺少本次操作的設定。');
+            $config=configFrom($p['config'],$needsLLM);
+        }
+        switch($action) {
+            case 'models': case 'test':
+                $rag=engine($config);
+                if($action==='models') $r['models']=$rag->getModels();
+                else $r['reply']=$rag->chat([['role'=>'user','content'=>'請只回答 OK，以確認 API 連線成功。']],0.1);
+                break;
+            case 'list': case 'add': case 'update': case 'delete': case 'ask': case 'search': case 'manual':
+                $rag=engine($config,$state['id']); $rag->initialize();
+                if($action==='list') { $offset=intField($p,'offset',0,1000000); $r['documents']=$rag->listDocuments(31,$offset); }
+                elseif($action==='add') $r['id']=$rag->addDocument(documentInput($p));
+                elseif($action==='update') { $id=intField($p,'id',1,PHP_INT_MAX); $d=documentInput($p); if(!isset($d['title'])&&!isset($d['auto_title'])) throw new InvalidArgumentException('修改文件時請填寫標題，或勾選 AI 自動產生。'); $r['updated']=$rag->updateDocument($id,$d); }
+                elseif($action==='delete') $r['deleted']=$rag->deleteDocument(intField($p,'id',1,PHP_INT_MAX));
+                else {
+                    $q=strvalField($p,'query');
+                    if($action==='ask') { $history=$p['history']??[]; if(!is_array($history)||count($history)>40) throw new InvalidArgumentException('對話歷史格式錯誤或過長。'); $r['result']=$rag->ask($q,['history'=>$history]); }
+                    elseif($action==='search') $r['result']=$rag->search($q);
+                    else $r['result']=$rag->searchByKeywords(preg_split('/[,，、;；\r\n]+/u',$q,-1,PREG_SPLIT_NO_EMPTY)?:[]);
+                }
+                break;
+            default: throw new InvalidArgumentException('未知操作。');
+        }
+        if($rag!==null) $r['trace']=$rag->getTrace();
+        echo json_encode(['ok'=>true]+$r,JSON_UNESCAPED_UNICODE|JSON_INVALID_UTF8_SUBSTITUTE|JSON_THROW_ON_ERROR);
+    } catch(Throwable $e) { if(http_response_code()===200) http_response_code(400); echo json_encode(['ok'=>false,'error'=>$e->getMessage()],JSON_UNESCAPED_UNICODE|JSON_INVALID_UTF8_SUBSTITUTE); }
+    exit;
+}
+$boot=json_encode(['csrf'=>$state['csrf'],'config'=>$defaults,'publicMode'=>$publicMode,'allowedUrls'=>$publicMode?$allowedUrls:[],'status'=>statusInfo()],JSON_HEX_TAG|JSON_HEX_AMP|JSON_HEX_APOS|JSON_HEX_QUOT|JSON_INVALID_UTF8_SUBSTITUTE|JSON_THROW_ON_ERROR);
+?>
+<!DOCTYPE html><html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PureRAG · Web Demo</title>
+<style>
+:root{color-scheme:light;--bg:#f4f6f8;--panel:#fff;--ink:#192b36;--muted:#61727f;--line:#dbe2e8;--accent:#087c79;--soft:#e6f4f2;--error:#a42929}*{box-sizing:border-box}body{margin:0;background:var(--bg);font:15px/1.6 system-ui,"Microsoft JhengHei",sans-serif;color:var(--ink)}header{background:#18333c;color:white;padding:24px max(20px,calc((100vw - 1240px)/2));display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap}h1{font-size:25px;margin:0;letter-spacing:-.5px}header p{margin:0;color:#b9d1d6;font-size:13px}main{max-width:1280px;margin:auto;padding:22px}h2{font-size:18px;margin:0 0 14px}h3{font-size:15px;margin:0 0 8px}section,.panel{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:20px;min-width:0}details>summary{cursor:pointer;font-weight:650}details>div{margin-top:12px}.settings{margin-bottom:16px}.grid{display:grid;grid-template-columns: minmax(0,1.15fr) minmax(0,1fr);gap:16px;align-items:start}.stack{display:grid;gap:16px}.fields{display:grid;grid-template-columns:2fr 1fr 1.4fr;gap:12px}.mini{display:grid;grid-template-columns:repeat(auto-fit,minmax(100px,1fr));gap:10px}.field{display:flex;flex-direction:column;gap:5px;min-width:0;margin-bottom:10px}label{font-weight:600;font-size:13px}input:not([type=checkbox]),textarea{width:100%;border:1px solid var(--line);border-radius:7px;padding:10px;background:white;color:var(--ink);font:inherit}textarea{resize:vertical;min-height:88px}input:focus,textarea:focus{outline:2px solid #80c9c4;outline-offset:1px}button{border:1px solid var(--line);border-radius:7px;background:white;color:var(--ink);font:inherit;font-weight:600;padding:9px 13px;cursor:pointer}button.primary{background:var(--accent);color:white;border-color:var(--accent)}button.danger{color:var(--error)}button:disabled{opacity:.55;cursor:wait}.actions{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:10px}.muted,small{font-size:12px;color:var(--muted)}.status{display:flex;gap:6px;flex-wrap:wrap}.pill{border:1px solid var(--line);padding:3px 9px;border-radius:20px;font-size:12px}.good{color:#11685a;background:#eaf7ef}.bad{color:var(--error);background:#fff0f0}.notice{margin:0 0 16px;padding:10px 14px;border:1px solid var(--line);border-radius:8px;background:white;white-space:pre-wrap;overflow-wrap:anywhere}.notice.error{color:var(--error);border-color:#e0b1b1}.notice.ok{color:#11685a}.messages{min-height:110px;max-height:460px;overflow:auto;display:flex;flex-direction:column;gap:12px;margin-bottom:12px}.message{padding:11px 14px;border-radius:9px;white-space:pre-wrap;overflow-wrap:anywhere;background:#f3f6f8}.message.user{background:var(--soft);align-self:flex-end;max-width:90%}.message strong{display:block;font-size:12px;color:var(--muted);margin-bottom:5px}.doc,.result{border-top:1px solid var(--line);padding:12px 0;overflow-wrap:anywhere}.doc:first-child,.result:first-child{border-top:0}.tags{font-size:12px;color:var(--accent);margin:3px 0}.excerpt,pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:8px 0;font:13px/1.6 system-ui,sans-serif;background:#f5f7f9;padding:10px;border-radius:6px;max-height:360px;overflow:auto}pre{font-family:Consolas,monospace}.split{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}.check{display:flex;align-items:center;gap:7px;font-weight:400}.rule{height:1px;background:var(--line);margin:16px 0}.empty{color:var(--muted);font-size:13px;padding:10px 0}footer{font-size:12px;color:var(--muted);padding:15px 0}.hidden{display:none!important}@media(max-width:850px){.grid,.fields{grid-template-columns:1fr}main{padding:12px}section,.panel{padding:15px}header{padding:18px}}
+</style></head><body><header><div><h1>PureRAG <span style="font-weight:400;color:#9ad8d4">/ Web Demo</span></h1><p>單檔 RAG 核心測試 · OpenAI 相容 API · SQLite</p></div><div class="status" id="env"></div></header><main>
+<div class="notice" id="notice" role="status">請先設定 LLM API，或使用手動關鍵字檢索（無需模型）。</div>
+<section class="settings"><details open id="settings"><summary>LLM API 設定</summary><div><div class="fields"><div class="field"><label for="base_url">API Base URL</label><input id="base_url" placeholder="http://127.0.0.1:11435/v1" autocomplete="off"><small>也接受完整 /chat/completions 網址；公開模式僅允許核准的網址。</small></div><div class="field"><label for="api_key">API Key（地端可留空）</label><input id="api_key" type="password" autocomplete="new-password" placeholder="不需要可留空"><small>只於此頁暫時使用，不儲存於伺服器或瀏覽器儲存空間。</small></div><div class="field"><label for="model">模型名稱</label><input id="model" list="models" placeholder="輸入或選擇模型" autocomplete="off"><datalist id="models"></datalist><small id="modelHint">可自動抓取模型清單，亦可手動輸入。</small></div></div><div class="actions"><button id="clearApi">清除 API 設定</button><button id="fetchModels">取得模型清單</button><button id="test">測試 API 連線</button></div><div class="rule"></div><details><summary>進階 RAG 參數</summary><div class="mini"><div class="field"><label for="tag">標籤權重</label><input type="number" id="tag" min="0" max="100"></div><div class="field"><label for="title">標題權重</label><input type="number" id="title" min="0" max="100"></div><div class="field"><label for="summary">摘要權重</label><input type="number" id="summary" min="0" max="100"></div><div class="field"><label for="content">內文權重</label><input type="number" id="content" min="0" max="100"></div><div class="field"><label for="time_bonus">時間獎勵</label><input type="number" id="time_bonus" min="0" max="100"></div><div class="field"><label for="context_limit">Context 字元上限</label><input type="number" id="context_limit" min="100" max="500000"></div></div><label class="check"><input type="checkbox" id="strict"> 僅根據知識庫回答</label><small>調整後下次操作立即生效。此限制由 LLM 提示詞執行，並非絕對保證。</small></details></div></details></section>
+<div class="grid"><div class="stack"><section><div class="split"><h2>RAG 問答與檢索</h2><button id="clearChat">清除對話</button></div><div class="messages" id="messages" aria-live="polite"><div class="empty">新增文件後，就可以開始提問。</div></div><div class="field"><label for="query">問題／關鍵字</label><textarea id="query" placeholder="例如：EPSON 印表機無法列印怎麼辦？"></textarea></div><div class="actions"><button class="primary" id="ask">RAG 問答</button><button id="search">只檢索（AI）</button><button id="manual">手動關鍵字</button></div><small>手動關鍵字以逗號分隔，不呼叫 LLM。問答歷史保留於此頁，重新整理即清除。</small></section><section><div class="split"><h2>參考資料與檢索結果</h2><span class="muted" id="resultMeta"></span></div><div id="results" class="empty">尚未檢索。</div></section><section><details open><summary>Debug Trace · 檢索流程</summary><div><pre id="trace">尚無紀錄</pre></div></details></section></div>
+<div class="stack"><section><div class="split"><h2 id="editorTitle">新增知識文件</h2><button id="sample">載入範例</button></div><div class="field"><label for="docContent">文件內文</label><textarea id="docContent" rows="7" placeholder="貼上需要納入知識庫的文字"></textarea><label for="txt">或載入 TXT 文件</label><input type="file" id="txt" accept=".txt,text/plain"></div><div class="field"><label for="docTitle">標題</label><input id="docTitle" placeholder="留空可由 AI 產生"></div><div class="field"><label for="docSummary">摘要</label><textarea id="docSummary" rows="2" placeholder="留空可由 AI 產生"></textarea></div><div class="field"><label for="docTags">標籤（逗號分隔）</label><input id="docTags" placeholder="例如：EPSON,印表機,故障"></div><label class="check"><input type="checkbox" id="auto" checked> 用 AI 自動補齊空白的標題、摘要與標籤</label><div class="actions"><button class="primary" id="add">新增至知識庫</button><button id="cancelEdit" class="hidden">取消修改</button></div><small>取消勾選 AI，並手動填入標題及標籤，即可離線新增文件。</small></section><section><div class="split"><h2>知識庫文件</h2><button id="reload">重新整理</button></div><div id="docs" class="empty">讀取中…</div><div class="actions"><button id="prev">上一頁</button><span id="page" class="muted"></span><button id="next">下一頁</button></div></section></div></div>
+<footer>API URL、Key、模型及檢索參數僅於本頁使用，重新整理即清除或恢復預設。Session 僅保留 CSRF 與知識庫識別碼；SQLite 仍按工作階段獨立存放於伺服器暫存目錄。未內建登入；公開部署需額外限制 API 來源與流量。請勿輸入機密資料。</footer></main>
+<script>
+'use strict';const boot=<?=$boot?>;const $=id=>document.getElementById(id);const el=(tag,txt,cls)=>{const n=document.createElement(tag);if(txt!==undefined)n.textContent=txt;if(cls)n.className=cls;return n};let busy=false,history=[],offset=0,editId=null,hasNext=false;
+function note(text,kind=''){ $('notice').textContent=text;$('notice').className='notice '+kind; }
+function applyConfig(c){for(const k of ['base_url','model','context_limit','time_bonus'])$(k).value=c[k];for(const k of ['tag','title','summary','content'])$(k).value=c.weights[k];$('strict').checked=c.strict;$('api_key').value='';}
+function clearApi(){for(const k of ['base_url','api_key','model'])$(k).value='';$('models').replaceChildren();$('modelHint').textContent='可自動抓取模型清單，亦可手動輸入。';}
+function cfg(needsLLM){const p={};for(const k of ['context_limit','time_bonus','tag','title','summary','content'])p[k]=$(k).value;p.strict=$('strict').checked;if(needsLLM)for(const k of ['base_url','api_key','model'])p[k]=$(k).value;return p;}
+async function rpc(action,data={}){const needsLLM=['models','test','ask','search'].includes(action)||(['add','update'].includes(action)&&data.auto&&['title','summary','tags'].some(k=>!data[k].trim()));const config=['list','delete'].includes(action)?{}:{config:cfg(needsLLM)};const res=await fetch(location.pathname,{method:'POST',headers:{'Content-Type':'application/json'},credentials:'same-origin',cache:'no-store',body:JSON.stringify({action,csrf:boot.csrf,...data,...config})});let j;try{j=await res.json()}catch(e){throw Error('伺服器未回傳 JSON（HTTP '+res.status+'），請檢查 PHP 錯誤紀錄。')}if(!j.ok)throw Error(j.error||'操作失敗');if(j.trace&&action!=='list'&&Object.keys(j.trace).length)$('trace').textContent=JSON.stringify(j.trace,null,2);return j;}
+async function run(fn,working='處理中…'){if(busy)return;busy=true;document.querySelectorAll('button,#settings input').forEach(b=>b.disabled=true);note(working);try{await fn()}catch(e){note(e.message,'error')}finally{busy=false;document.querySelectorAll('button,#settings input').forEach(b=>b.disabled=false);pagination();}}
+function pagination(){$('prev').disabled=busy||offset===0;$('next').disabled=busy||!hasNext;$('page').textContent='第 '+(Math.floor(offset/30)+1)+' 頁';}
+function resetEditor(){editId=null;$('editorTitle').textContent='新增知識文件';$('add').textContent='新增至知識庫';$('cancelEdit').classList.add('hidden');for(const k of ['docContent','docTitle','docSummary','docTags','txt'])$(k).value='';$('auto').checked=true;}
+function edit(d){editId=d.id;$('editorTitle').textContent='修改文件 #'+d.id;$('add').textContent='儲存修改';$('cancelEdit').classList.remove('hidden');$('docContent').value=d.content;$('docTitle').value=d.title;$('docSummary').value=d.summary;$('docTags').value=(d.tags||[]).join(', ');$('auto').checked=false;$('docContent').focus();}
+function detail(text,label='查看全文'){const d=el('details');d.append(el('summary',label),el('div',text,'excerpt'));return d;}
+async function list(){const j=await rpc('list',{offset});hasNext=j.documents.length>30;const docs=j.documents.slice(0,30),root=$('docs');root.replaceChildren();root.className='';if(!docs.length)root.append(el('div','尚無文件。','empty'));for(const d of docs){const item=el('div',undefined,'doc');item.append(el('h3','#'+d.id+' · '+d.title),el('div',(d.tags||[]).join(' · '),'tags'),el('div',d.summary,'muted'),detail(d.content));const a=el('div',undefined,'actions'),b=el('button','修改'),del=el('button','刪除','danger');b.onclick=()=>edit(d);del.onclick=()=>{if(confirm('確定刪除「'+d.title+'」？'))run(async()=>{await rpc('delete',{id:d.id});if(editId===d.id)resetEditor();if(docs.length===1&&offset>0)offset-=30;await list();note('文件已刪除。','ok')})};a.append(b,del);item.append(a);root.append(item)}pagination();}
+function addMessage(role,text){const root=$('messages');if(root.querySelector('.empty'))root.replaceChildren();const m=el('div',undefined,'message '+role);m.append(el('strong',role==='user'?'你':'AI'),el('div',text));root.append(m);root.scrollTop=root.scrollHeight;}
+function showResults(r,mode){const root=$('results');root.replaceChildren();root.className='';const docs=mode==='ask'?r.references:r.documents;$('resultMeta').textContent=mode==='ask'?`${r.context_chars} 字元 · ${docs.length} 份來源`:`命中 ${r.matched_count} 份 · 顯示 ${docs.length} 份`;root.append(el('div','關鍵字：'+(r.keywords||[]).join('、'),'tags'));if(!docs.length)root.append(el('div','未找到相關文件。','empty'));for(const d of docs){const item=el('div',undefined,'result');item.append(el('h3',(d.citation?'['+d.citation+'] ':'')+d.title),el('div','文件 #'+d.id+(d.final_score!=null?' · 分數 '+d.final_score:'')+(d.truncated?' · 內容截斷':''),'muted'));if(d.score_breakdown)item.append(el('div',Object.entries(d.score_breakdown).map(([k,v])=>k+' +'+v).join(' · ')+' · 時間 +'+(d.time_bonus||0),'muted'));item.append(detail(d.content,mode==='ask'?'查看送入模型的內容':'查看文件內容'));root.append(item)}}
+applyConfig(boot.config);for(const [k,v] of Object.entries(boot.status)){const n=el('span',k==='php'?'PHP '+v:k.toUpperCase()+' '+(v?'OK':'缺少'),'pill '+(v?'good':'bad'));$('env').append(n)}
+$('clearApi').onclick=()=>{clearApi();note('已清除本頁 API 設定。','ok')};
+$('base_url').addEventListener('input',()=>{$('api_key').value='';$('model').value='';$('models').replaceChildren();});
+window.addEventListener('pageshow',e=>{if(e.persisted)clearApi();});
+if(boot.publicMode){$('base_url').placeholder=boot.allowedUrls[0]||'尚未設定允許的 API';$('modelHint').textContent='公開模式：僅允許管理員核准的 HTTPS API。';}
+$('fetchModels').onclick=()=>run(async()=>{const j=await rpc('models');$('models').replaceChildren();for(const m of j.models){const o=el('option');o.value=m;$('models').append(o)}if(!$('model').value&&j.models.length===1)$('model').value=j.models[0];$('modelHint').textContent='取得 '+j.models.length+' 個模型；點選欄位或輸入名稱。';note('成功取得 '+j.models.length+' 個模型。','ok')},'正在取得模型清單…');
+$('test').onclick=()=>run(async()=>{const j=await rpc('test');note('API 連線成功，模型回覆：'+j.reply,'ok')},'正在測試 LLM API…');
+$('add').onclick=()=>run(async()=>{const j=await rpc(editId===null?'add':'update',{id:editId,content:$('docContent').value,title:$('docTitle').value,summary:$('docSummary').value,tags:$('docTags').value,auto:$('auto').checked});const msg=editId===null?'已新增文件 #'+j.id:'文件已更新。';resetEditor();offset=0;await list();note(msg,'ok')},'正在儲存文件；AI 補齊欄位時可能需要數次模型呼叫…');
+$('cancelEdit').onclick=resetEditor;$('sample').onclick=()=>{resetEditor();$('docContent').value='EPSON 印表機無法列印時，先確認電源與 USB 連線，再檢查墨水存量。若仍無法列印，確認列印佇列與預設印表機設定。';$('docTitle').value='EPSON 印表機故障排除';$('docSummary').value='印表機無法列印時的基本檢查方式';$('docTags').value='EPSON,印表機,故障,列印';$('auto').checked=false;};
+$('txt').onchange=async()=>{const f=$('txt').files[0];if(!f)return;if(f.size>5*1024*1024){note('TXT 檔案請小於 5 MB。','error');$('txt').value='';return}try{$('docContent').value=await f.text();note('TXT 已載入，請確認編碼與內文。','ok')}catch(e){note('無法讀取 TXT。','error')}};
+for(const mode of ['ask','search','manual'])$(mode).onclick=()=>run(async()=>{const q=$('query').value.trim();if(!q)throw Error('請輸入問題或關鍵字。');const j=await rpc(mode,{query:q,...(mode==='ask'?{history:history.slice(-40)}:{})});const r=j.result;if(mode==='ask'){addMessage('user',q);addMessage('assistant',r.answer);history.push({role:'user',content:q},{role:'assistant',content:r.answer});history=history.slice(-40);$('query').value=''}showResults(r,mode);note(mode==='ask'?'問答完成。':'檢索完成。','ok')},mode==='ask'?'正在檢索並呼叫 LLM 回答…':'正在檢索…');
+$('clearChat').onclick=()=>{history=[];$('messages').replaceChildren(el('div','對話已清除。','empty'));$('results').replaceChildren(el('div','尚未檢索。','empty'));$('resultMeta').textContent='';$('trace').textContent='尚無紀錄';};
+$('reload').onclick=()=>run(async()=>{await list();note('知識庫已更新。','ok')});$('prev').onclick=()=>run(async()=>{offset=Math.max(0,offset-30);await list();note('知識庫已更新。','ok')});$('next').onclick=()=>run(async()=>{offset+=30;await list();note('知識庫已更新。','ok')});
+run(async()=>{await list();note('請設定 LLM API，或載入範例文件開始測試。')},'正在初始化知識庫…');
+</script></body></html>

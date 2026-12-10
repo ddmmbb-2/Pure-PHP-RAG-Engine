@@ -1,311 +1,204 @@
-# Pure PHP RAG Engine 🚀
+# Pure PHP RAG Engine
 
-一個輕量、極簡、**零依賴 (Zero Dependencies)** 的檢索增強生成 (RAG) 系統。完全使用純 PHP 與 SQLite 打造，無需安裝 Composer 或任何複雜的後端框架，只需將檔案放入 PHP 伺服器即可運作！
+**Lightweight, single-file RAG SDK for PHP — no Composer, no embeddings, no vector database.**
 
-A lightweight, minimalist, and **Zero Dependencies** Retrieval-Augmented Generation (RAG) system. Built entirely with pure PHP and SQLite, requiring no Composer or complex backend frameworks. Just drop the files into your PHP server and run!
+以純 PHP 實作的輕量檢索增強生成（RAG）函式庫。透過 LLM 萃取關鍵字，再比對標籤、標題、摘要與完整內文，進行加權排序及 Context 組合。適合既有 PHP 系統、內部知識庫及地端 AI 應用。
 
----
+**目前版本 / Current version:** SDK v0.1.0-alpha.2 · Web Demo v0.1.0-alpha.3
 
-## 📋 目錄 / Table of Contents
+## 線上測試 / Live Demo
 
-- [核心特色 / Features](#-核心特色--features)
-- [系統需求 / Requirements](#-系統需求--requirements)
-- [快速開始 / Quick Start](#-快速開始--quick-start)
-- [詳細設定 / Configuration](#-詳細設定--configuration)
-  - [LLM API 設定 / LLM API Setup](#-llm-api-設定--llm-api-setup)
-  - [支援的 API 類型 / Supported API Types](#-支援的-api-類型--supported-api-types)
-  - [使用地端 Ollama / Using Local Ollama](#-使用地端-ollama--using-local-ollama)
-- [知識庫管理 (dataset.php)](#-知識庫管理-datasetphp)
-- [RAG 對話介面 (index.php)](#-rag-對話介面-indexphp)
-- [RAG 運作原理詳解 / How RAG Works](#-rag-運作原理詳解--how-rag-works)
-- [權重計分邏輯 / Scoring Algorithm](#-權重計分邏輯--scoring-algorithm)
-- [客製化調整 / Customization](#-客製化調整--customization)
-- [檔案結構 / File Structure](#-檔案結構--file-structure)
-- [常見問題 / FAQ](#-常見問題--faq)
-- [貢獻 / Contributing](#-貢獻--contributing)
-- [授權 / License](#-授權--license)
+**[Try PureRAG Web Demo](https://test2.ddmmbb.org/test/rag/PureRAG-2.php)**
 
----
+- 直接在網頁填寫 OpenAI-compatible API Base URL、API Key 與模型；可抓取模型清單並測試連線。
+- 支援 TXT 或貼上文字建檔、AI 產生標題／摘要／標籤、文件管理、純檢索、完整 RAG 問答及 Debug Trace。
+- API 設定僅在當前頁面使用；Demo 不將其寫入 Session、SQLite 或設定檔。重新整理即重設設定。
+- 知識庫依 PHP Session 隔離，SQLite 存放於伺服器暫存目錄。不同瀏覽器通常有各自的知識庫；同一 Session 的分頁共用資料。
+- Demo 非永久知識庫服務，請只使用非敏感測試資料。API Key 會經由 Demo 伺服器轉送至指定 LLM 服務；請確認信任主機及 API 服務。公開站點可限制允許的 API 網址。
 
-## ✨ 核心特色 / Features
+Bring your own OpenAI-compatible endpoint, key and model. Settings are page-scoped; the demo does not persist them. Each PHP session has its own temporary SQLite knowledge base. Do not upload confidential data. A remote demo's localhost points to its server, not your PC.
 
-*   **🪶 絕對輕量 (Zero Dependencies)**
-    *   **ZH**: 無須 Composer，無須框架。環境只需要 PHP 7.4+，並啟用 cURL 與 PDO_SQLite 擴充功能。所有依賴（Bootstrap、marked.js）皆透過 CDN 載入。
-    *   **EN**: No Composer, no framework. Only requires PHP 7.4+ with cURL and PDO_SQLite extensions enabled. All frontend dependencies (Bootstrap, marked.js) are loaded via CDN.
-*   **🤖 靈活的 LLM 支援 (Flexible LLM Support)**
-    *   **ZH**: 支援 OpenAI 相容 API（gpt-4o、gpt-3.5 等）以及本地 Ollama。可隨時在 `dataset.php` 設定頁切換。
-    *   **EN**: Supports OpenAI-compatible APIs (gpt-4o, gpt-3.5, etc.) and local Ollama. Switch anytime via the settings panel in `dataset.php`.
-*   **🧠 獨家 RAG 權重演算法 (Exclusive RAG Scoring)**
-    *   **ZH**: 採用「標籤命中（+15）、標題命中（+10）、摘要命中（+5）」加權，並加入「時間衰減補償」（最新文章最高+10），確保精準且具時效性的檢索結果。
-    *   **EN**: Weighted scoring based on "Tag hit (+15), Title hit (+10), Summary hit (+5)" plus a time decay bonus (up to +10 for the freshest articles) for precise, timely retrieval.
-*   **💬 現代化對話介面 (Modern Chat UI)**
-    *   **ZH**: 類似 ChatGPT 的響應式介面，支援 Markdown 即時渲染。每次回答自動附上「參考文件」與「附件下載連結」，點擊文件標題可彈出完整內容。
-    *   **EN**: Responsive ChatGPT-like interface with real-time Markdown rendering. Each answer automatically appends "References" and "Attachment Links", with a modal popup to view full document content.
-*   **🌍 智慧多語系 (Smart Multilingual)**
-    *   **ZH**: 介面支援繁中 / 英文一鍵切換。LLM 嚴格跟隨使用者提問的語言回答，並以相同語言萃取關鍵字。
-    *   **EN**: UI toggle for Traditional Chinese / English. The LLM strictly follows the user's input language for both keyword extraction and final responses.
-*   **📂 強大的資料集管理 (Powerful Dataset Management)**
-    *   **ZH**: `dataset.php` 提供文章上傳（貼上文字或 .txt 檔案），並利用 LLM 自動生成標題、摘要、標籤。支援多附件上傳、搜尋、分頁、內文 / 標籤編輯、LLM 重寫、刪除等完整 CRUD。
-    *   **EN**: `dataset.php` allows article upload (paste or .txt), with LLM auto-generating titles, summaries, and tags. Supports multiple attachments, search, pagination, full CRUD (edit content, edit tags, LLM rewrite, delete).
+## 下載 / Download
 
----
+| File | 用途 / Purpose |
+|---|---|
+| [PureRAG.php](PureRAG.php) · [Raw](https://raw.githubusercontent.com/ddmmbb-2/Pure-PHP-RAG-Engine/main/PureRAG.php) | 單檔 SDK / Single-file library |
+| [demo.php](demo.php) · [Raw](https://raw.githubusercontent.com/ddmmbb-2/Pure-PHP-RAG-Engine/main/demo.php) | Web Demo / 網頁測試介面 |
+| [Download ZIP](https://github.com/ddmmbb-2/Pure-PHP-RAG-Engine/archive/refs/heads/main.zip) | 完整專案 / Repository archive |
 
-## 💻 系統需求 / Requirements
+只需要下載 PureRAG.php 並 require_once 即可整合。不需要安裝框架或 Composer，也不需要向量模型。LLM 呼叫仍需可用的 API 服務。
 
-- PHP 7.4 或更高版本 / PHP 7.4 or higher
-- 必要 PHP 擴充功能 / Required extensions:
-  - `curl`
-  - `pdo_sqlite`
-  - `mbstring`
-  - `json`
-- 網頁伺服器（Apache、Nginx、XAMPP、內建 PHP server 皆可）
-- 寫入權限於專案根目錄（自動建立資料庫及 `data/` 資料夾）
+## 核心特色 / Features
 
----
+- 單檔、零第三方 PHP 套件依賴 / Single-file, no third-party PHP packages.
+- 統一 OpenAI-compatible API：支援符合協定的 OpenAI、Ollama、llama.cpp 等服務 / Unified OpenAI-compatible API.
+- SQLite、自訂 PDO 連線、外部文件陣列或自訂 provider / Flexible document sources.
+- AI 自動產生文件標題、摘要、標籤，以及查詢關鍵字 / AI metadata and keyword extraction.
+- 標籤、標題、摘要、內文加權檢索；不需要 embeddings / Weighted lexical retrieval.
+- 可獨立執行純檢索、Context 組合、完整 RAG 問答 / Independent retrieval, context building and answering.
+- 可調整權重、上下文長度、時間獎勵；支援檢索流程追蹤與引用 / Configurable scoring, context, trace and references.
+- 核心不啟動 PHP Session、不輸出 HTML、不保存對話 / No session or UI side effects; caller-owned history.
 
-## 🚀 快速開始 / Quick Start
+## 系統需求 / Requirements
 
-1. **下載或複製專案 / Download or Clone**
-   ```bash
-   git clone https://github.com/ddmmbb-2/Pure-PHP-RAG-Engine.git
-   cd Pure-PHP-RAG-Engine
-   ```
-   或直接下載 ZIP 並解壓縮至網頁伺服器目錄。
+- PHP 7.4+（建議使用仍受安全支援的 PHP 8.x / a supported PHP 8.x release is recommended）
+- PDO + PDO_SQLite：使用 SQLite 時需要 / for SQLite mode
+- cURL：使用內建 HTTP 傳輸時需要 / for built-in HTTP transport
+- mbstring：建議啟用 / recommended
+- OpenAI 相容 LLM API：AI 功能需要；手動關鍵字檢索不需要 / required for AI operations only
+- Web Demo 另需 PHP Session 與可寫入的伺服器暫存目錄 / writable temporary storage and PHP sessions
 
-2. **設定寫入權限 / Set Write Permissions**
-   確保 PHP 有權限在專案目錄下建立檔案：
-   ```bash
-   chmod -R 755 .   # Linux / macOS
-   ```
-   Windows 用戶通常無需特別設定。
+## 快速開始 / Quick start
 
-3. **啟動伺服器 / Start Server**
-   若使用 PHP 內建伺服器：
-   ```bash
-   php -S localhost:8000
-   ```
-   然後在瀏覽器打開 `http://localhost:8000`。
+```php
+<?php
+require_once __DIR__ . '/PureRAG.php';
 
-4. **首次設定 LLM API / First-time API Setup**
-   進入 `dataset.php`，點擊右上角 ⚙️ 按鈕，填入：
-   - **API 類型**：OpenAI 或 Ollama
-   - **API URL**：預設為 OpenAI `https://api.openai.com/v1/chat/completions`
-   - **模型**：例如 `gpt-4o-mini`、`gpt-3.5-turbo`
-   - **API Key**：若使用 OpenAI 則必填
-   點擊儲存後，系統會自動產生 `settings.json`。
+$rag = new PureRAG([
+    // Use a private, writable directory outside the web document root.
+    'database' => '/path/to/private/knowledge.db',
+    'base_url' => 'http://127.0.0.1:11434/v1',
+    'api_key'  => '',
+    'model'    => 'your-model-name',
+    'trace'    => true,
+]);
 
-5. **上傳知識文件 / Upload Knowledge**
-   在 `dataset.php` 中貼上文字或上傳 `.txt` 檔案，並可附加任意附件（PDF、圖片等，但不解析內容，僅供下載）。LLM 將自動產生標題、摘要與標籤。
+$rag->initialize();
 
-6. **開始對話 / Start Chat**
-   返回首頁 (`index.php`)，輸入問題，系統將根據您的知識庫回答並附上參考來源。
+$id = $rag->addDocument([
+    'content'      => '印表機無法列印時，請檢查電源與連線。',
+    'auto_title'   => true,
+    'auto_summary' => true,
+    'auto_tags'    => true,
+]);
 
----
-
-## ⚙️ 詳細設定 / Configuration
-
-### 🔑 LLM API 設定 / LLM API Setup
-
-所有設定儲存在專案根目錄的 `settings.json`。您可以手動編輯，或透過網頁介面（`dataset.php` → 設定按鈕）修改。
-
-```json
-{
-  "api_type": "openai",
-  "api_url": "https://api.openai.com/v1/chat/completions",
-  "model": "gpt-4o-mini",
-  "api_key": "sk-..."
-}
+$result = $rag->ask('印表機無法列印怎麼辦？');
+echo $result['answer'];
+print_r($result['references']);
+print_r($rag->getTrace());
 ```
 
-- **api_type**：`openai` 或 `ollama`。當選用 `ollama` 時，`api_key` 會被忽略。
-- **api_url**：API 端點。使用 Ollama 時通常為 `http://localhost:11434/v1/chat/completions`（須先確保模型已下載）。
-- **model**：模型名稱。對於 Ollama，請確認已執行 `ollama pull <model>`。
-- **api_key**：僅 OpenAI 需要。
+可直接指定 title、summary、tags 及 content，無須 AI 建檔。雲端 API 金鑰請由應用程式安全注入，不要寫入公開原始碼。
 
-### 🌐 支援的 API 類型 / Supported API Types
+## 只使用檢索 / Retrieval only
 
-| API 類型 | 範例 URL | 需要 API Key |
-|----------|----------|--------------|
-| OpenAI   | `https://api.openai.com/v1/chat/completions` | 是 |
-| Ollama   | `http://localhost:11434/v1/chat/completions` | 否 |
-| 其他 OpenAI 相容服務 (如 Groq, DeepInfra) | 自訂 | 視服務而定 |
+```php
+// LLM extracts keywords; no answer generation.
+$result = $rag->search('印表機故障');
+print_r($result['documents']);
 
-### 🦙 使用地端 Ollama / Using Local Ollama
+// No LLM request.
+$result = $rag->searchByKeywords(['印表機', '故障']);
 
-1. 安裝 Ollama：`curl -fsSL https://ollama.com/install.sh | sh`
-2. 下載模型：`ollama pull llama3` 或 `ollama pull mistral`
-3. 確認服務運行：`ollama serve` （預設監聽 11434 port）
-4. 在 `dataset.php` 設定中：
-   - API 類型：Ollama
-   - API URL：`http://localhost:11434/v1/chat/completions`
-   - 模型：輸入您下載的模型名稱，如 `llama3`
-   - API Key：留空
-
----
-
-## 📚 知識庫管理 (dataset.php)
-
-此頁面提供完整的文章生命週期管理：
-
-- **新增文章**：貼上純文字或上傳 `.txt` 檔案，LLM 將自動生成標題、摘要（100 字內）與主題標籤（JSON 陣列）。若文章提及日期，會強制添加 `yyyyMMdd` 格式標籤以便查詢。
-- **附件**：可一併上傳多個檔案，儲存在 `data/` 目錄，並於文章列表與對話結果中提供下載。
-- **列表功能**：表格顯示所有文章，含分頁（每頁 30 筆）、關鍵字搜尋（搜尋標題、摘要、標籤、內文）。
-- **操作按鈕**：
-  - 📝 編輯內文：可修改文章全文並上傳新附件（不會覆蓋原有附件）。
-  - 🏷️ 編輯標籤：直接輸入逗號分隔的標籤。
-  - ✨ LLM 重寫：呼叫 LLM 對文章進行重點整理與細節補充。
-  - 🗑️ 刪除：刪除文章及相關附件檔案。
-
----
-
-## 💬 RAG 對話介面 (index.php)
-
-- **聊天室風格**：訊息氣泡區分使用者與 AI，AI 回答支援 Markdown 呈現（標題、列表、程式碼區塊等）。
-- **記憶機制**：基於 Session 保留對話脈絡，可點擊「清除記憶」重置。
-- **參考文件區塊**：每則 AI 回答下方自動列出檢索到的文件標題與附件。點擊標題彈出 Modal 檢視完整內文，附件另開下載。
-- **語言切換**：右上角下拉選單可隨時切換繁中 / 英文介面。
-- **RAG 觸發**：每次發送訊息，後端自動進行關鍵字萃取 → 資料庫檢索 → 權重計分 → Context 組合 → LLM 回答。
-
----
-
-
-## 🧪 RAG 運作原理詳解 / How RAG Works
-
-整個 RAG 流程發生在 `index.php` 的 POST 請求處理中，包含以下階段：  
-*The entire RAG pipeline is executed in the POST request handler of `index.php`, consisting of the following stages:*
-
-1. **關鍵字萃取 (Keyword Extraction)**  
-   - 使用者提問 → 呼叫 LLM 萃取成逗號分隔的關鍵字（如 `AI,機器學習,2024`）。  
-   - 為避免 JSON 格式錯誤，採用純文字列表而非 JSON 陣列，大幅提高穩定性。  
-   - *The user's question is sent to the LLM to extract comma-separated keywords (e.g., `AI,machine learning,2024`).*  
-   - *To avoid JSON parsing errors, a plain text list is used instead of a JSON array, greatly improving reliability.*
-
-2. **資料庫全文檢索 (Database Retrieval)**  
-   - 將所有文章的 `title`, `summary`, `tags` 欄位與每個關鍵字進行**大小寫無關**比對。  
-   - 若任一關鍵字命中，該文章進入計分階段。  
-   - *Each keyword is matched against the `title`, `summary`, and `tags` fields of all articles using a **case-insensitive** comparison.*  
-   - *If any keyword matches, the article proceeds to the scoring phase.*
-
-3. **權重計分與時間補償 (Scoring & Time Bonus)**  
-   - 基礎分：標籤完全相等 +15，標題包含 +10，摘要包含 +5。  
-   - 時間補償：先依照建立時間排序，最新文章可獲得最高 +10 的時間獎勵分數，越舊遞減。  
-   - 最終分數 = 基礎分 + 時間獎勵分，依此重新排序。  
-   - *Base score: exact tag match +15, title contains +10, summary contains +5.*  
-   - *Time bonus: articles are first sorted by creation time; the newest receives up to +10, decreasing for older articles.*  
-   - *Final score = base score + time bonus; articles are re-ranked accordingly.*
-
-4. **Context 組合 (Context Assembly)**  
-   - 從最高分文章開始，擷取 `標題` + `完整內文`，合併成單一字串。  
-   - 控制總字數在 **6000 字元**以內（可於程式碼中修改 `$charLimit`），避免超出 LLM 上下文限制。  
-   - *Starting from the highest-scoring article, the `title` and full `content` are concatenated into a single string.*  
-   - *Total character count is kept under **6000 characters** (adjustable via `$charLimit`) to avoid exceeding the LLM's context window.*
-
-5. **LLM 回答生成 (LLM Generation)**  
-   - 系統提示詞要求 LLM 嚴格依據提供的參考資料回答，並強制使用使用者提問的語言。  
-   - 將最近幾輪對話歷史（最多 4000 字元）與當前問題一併傳送，保持上下文連貫。  
-   - 呼叫 LLM API，取得最終回答。  
-   - *The system prompt instructs the LLM to answer strictly based on the provided references and to use the same language as the user's question.*  
-   - *Recent conversation history (up to 4000 characters) is included with the current query to maintain context.*  
-   - *The LLM API is called and the final answer is returned.*
-
-6. **前端渲染與參考來源 (Frontend Rendering)**  
-   - AI 回答以 Markdown 解析後顯示。  
-   - 下方自動附加「📖 參考文件」清單，包含文件標題（可點擊查看全文）與附件下載連結。  
-   - 這些參考資訊會存入 Session，重新整理頁面也不會消失。  
-   - *The AI response is parsed as Markdown and displayed.*  
-   - *A "📖 References" list is automatically appended, showing document titles (clickable to view full content) and attachment download links.*  
-   - *Reference data is stored in the session, so it persists even after a page refresh.*
-
----
-
-
-## ⚖️ 權重計分邏輯 / Scoring Algorithm
-
-| 比對位置 / Match Location | 分數 / Score |
-|---------------------------|--------------|
-| 標籤完全相等 (Tag exact match) | +15 |
-| 標題包含關鍵字 (Title contains) | +10 |
-| 摘要包含關鍵字 (Summary contains) | +5 |
-| 時間獎勵 (Time bonus) | 最新文章 +10，往後每篇遞減 1，最低 0 |
-
-總分 = 基礎分總和 + 時間獎勵。  
-此設計確保「標籤精準匹配」權重最高，同時「新文章」有輕微加分，避免過時資訊主導。
-
----
-
-## 🛠️ 客製化調整 / Customization
-
-您可以直接編輯 PHP 原始碼來調整系統行為：
-
-- **修改 Context 長度上限**：  
-  在 `index.php` 中搜尋 `$charLimit = 6000;`，調整數字即可。
-- **修改歷史對話保留長度**：  
-  搜尋 `$historyCharCount > 4000`，變更上限。
-- **調整分頁筆數**：  
-  `dataset.php` 中 `$limit = 30;`。
-- **更換前端 Markdown 渲染器**：  
-  使用 CDN 的 `marked.js`，可更換版本或改用其他函式庫。
-- **變更 LLM 溫度參數**：  
-  在 `callLLM` 函數中，`$temperature` 預設為 0.3（關鍵字萃取）與 0.5（回答生成），可自行調整。
-- **自訂系統提示詞**：  
-  搜尋 `$sysPrompt`，修改 LLM 的行為指令。
-
----
-
-## 📁 檔案結構 / File Structure
-
-```text
-Pure-PHP-RAG-Engine/
-├── index.php          # 前端聊天介面 + 後端 RAG 邏輯 (單檔整合)
-├── dataset.php        # 知識庫管理後台
-├── articles.db        # SQLite 資料庫 (自動產生)
-├── settings.json      # LLM API 設定 (自動產生)
-├── data/              # 附件存放目錄 (自動產生)
-└── README.md          # 本說明文件
+// Build context from the existing result without repeating the search.
+$context = $rag->buildContext($result['documents']);
+echo $context['context'];
 ```
 
----
+## 不使用 SQLite / Use external documents
 
+可以直接將既有系統的資料轉換成文件陣列，無須複製至另一個資料庫。每份文件應有唯一 ID。
 
----
+```php
+require_once __DIR__ . '/PureRAG.php';
 
-## ❓ 常見問題 / FAQ
+$rag = new PureRAG(['trace' => true]);
+$documents = [
+    [
+        'id' => 1,
+        'title' => '設備維護',
+        'summary' => '日常檢查',
+        'tags' => ['維護'],
+        'content' => '印表機故障時先檢查電源。',
+    ],
+];
 
-**Q: 為什麼我上傳文章後，對話時卻找不到相關資訊？**  
-A: 請檢查以下項目：
-- LLM 萃取出的關鍵字是否與文章標籤/標題相符？可觀察 `index.php` 的網路回應中的 `references` 是否為空。
-- 文章內文過長可能超過 Context 字數限制（6000 字），導致部分文章被截斷。可調高 `$charLimit`。
-- 確保 `settings.json` 設定正確且 LLM 服務正常。
+$result = $rag->searchByKeywords(
+    ['印表機'],
+    ['documents' => $documents]
+);
+print_r($result['documents']);
+```
 
-**Q: 可以使用自己的 OpenAI API Key 嗎？**  
-A: 當然，請在 `dataset.php` 設定頁面中輸入您的金鑰。系統不會將金鑰上傳至任何第三方。
+亦可透過 searchDocuments() 或 provider callback 接入其他資料來源。使用 AI 自動萃取關鍵字時，仍需設定 LLM API。
 
-**Q: 如何讓 LLM 回答只使用我上傳的資料，不依賴模型自身知識？**  
-A: 可修改 `index.php` 中的系統提示詞 (`$sysPrompt`)，加入更嚴格的指示，例如「如果參考資料沒有答案，請回答『我不知道』，不要使用外部知識」。
+## 檢索演算法 / Retrieval algorithm
 
-**Q: 附件支援哪些格式？**  
-A: 任何檔案皆可上傳，但僅作為下載用途，系統**不會**解析附件內容（例如 PDF、圖片），僅將它們與文章關聯。
+| 欄位 / Field | 預設權重 / Default |
+|---|---:|
+| 標籤完全命中 / Exact tag match | +15 |
+| 標題包含 / Title contains | +10 |
+| 摘要包含 / Summary contains | +5 |
+| 內文包含 / Content contains | +3 |
+| 時間獎勵 / Recency bonus | 最高 / Up to +10 |
 
-**Q: 可以部署到共享主機 (shared hosting) 嗎？**  
-A: 可以，只要主機支援 PHP 7.4+ 和 SQLite3，且擁有寫入權限即可。
+每個關鍵字在同一欄位只計分一次。**即使標籤、標題及摘要均未命中，只要內文命中仍可成為候選文件。** 先計算基礎分，再依候選文件建立時間加分，最後排序並選取文件組合 Context。
 
-**🔒 安全性提醒 / Security Notice**  
-- 本系統**未內建任何使用者認證機制**（無登入、無權限控制），因此**不建議直接暴露於公開網際網路**。  
-- 適合的部署場景為**內部網路（區網）**，例如作為公司、團隊或個人的私有 Wiki／知識庫 RAG 系統。  
-- 若您需要對外開放使用，**請務必自行增加登入系統**（例如 HTTP Basic Auth、IP 限制，或整合既有帳號驗證），並妥善保護 `dataset.php` 管理後台，避免未授權存取與資料外洩。  
-- 另外，請確保 `data/` 目錄及 `settings.json` 檔案權限設定正確（例如禁止直接透過網址存取），以保護您的 API 金鑰與上傳檔案。
+This approach prioritizes metadata while retaining full-content lexical matching. It is not embedding-based semantic search; the LLM extracts query keywords and generates the final answer.
 
----
+```php
+$rag = new PureRAG([
+    'weights' => [
+        'tag' => 15, 'title' => 10, 'summary' => 5, 'content' => 3,
+    ],
+    'time_bonus' => 10,
+    'context_limit' => 6000,
+    'history_limit' => 4000,
+    'strict' => true,
+    'trace' => true,
+]);
+```
 
-## 🤝 貢獻 / Contributing
+Context 與 history 上限為字元數，非 token 數。預設 strict 模式要求 LLM 依據參考文件作答，但不能保證模型完全遵循指令。權重設為 0 可停用該欄位的計分。
 
-歡迎提交 Pull Requests 或回報 Issues！  
-如果您有更好的 Prompt 設計、權重演算法優化、或想新增功能（例如串接更多 API、支援 embedding 搜尋），都非常歡迎。
+## 主要 API / Public methods
 
----
+| Method | Purpose |
+|---|---|
+| initialize() | 初始化 SQLite / Initialize |
+| getModels() | 取得模型清單 / List models |
+| addDocument(), updateDocument(), deleteDocument() | 文件建檔、更新、刪除 / CRUD |
+| getDocument(), listDocuments() | 文件讀取 / Read documents |
+| getAttachments() | 查詢附件紀錄 / Read attachment records |
+| generateMetadata() | 生成標題、摘要、標籤 / Generate metadata |
+| extractKeywords() | 萃取關鍵字 / Extract keywords |
+| search(), searchByKeywords(), searchDocuments() | 檢索 / Retrieve |
+| getContext(), buildContext() | 組合上下文 / Assemble context |
+| ask() | 完整 RAG 問答 / RAG question answering |
+| chat() | 一般 LLM 對話 / Chat |
+| getTrace() | 檢索與呼叫紀錄 / Debug trace |
 
-## 📜 授權 / License
+對話歷史由應用端透過 ask() 的 history 選項傳入。核心不管理登入權限、不負責附件實體檔案存放，也不自動保存聊天紀錄。
 
-本專案採用 [MIT License](LICENSE) 授權。您可以自由使用、修改與商業運用。  
-This project is licensed under the [MIT License](LICENSE).
+## 本機 Demo / Run locally
 
+將 PureRAG.php 和 demo.php 放在同一目錄，在該目錄執行：
+
+```bash
+php -S 127.0.0.1:8000
+```
+
+開啟 http://127.0.0.1:8000/demo.php ，填寫 Base URL、Key（地端 API 不一定需要）、模型後開始測試。亦可部署至 Apache 或其他 PHP 主機。GitHub Pages 本身無法執行 PHP。
+
+### 公開部署安全 / Public deployment security
+
+Demo 預設允許自訂 API URL，**只適合本機或可信任環境**。對外部署必須先限制伺服器端 API 請求，避免 SSRF；例如 Apache mod_env：
+
+```apache
+SetEnv PURERAG_DEMO_PUBLIC 1
+SetEnv PURERAG_DEMO_ALLOWED_URLS "https://api.openai.com/v1"
+```
+
+允許清單使用精確 HTTPS Base URL，多個網址以逗號分隔。請只允許可信任的公開服務，另設伺服器網路出口限制、HTTPS、速率與容量限制、暫存資料清理，並避免紀錄含金鑰的 POST 本文。現版尚未實作完整公網防濫用及自動清理機制；未設防不可直接對外開放。
+
+## 原有應用程式 / Legacy standalone app
+
+原本的 index.php、dataset.php 與 ragforexe/ 保留，仍是獨立舊版實作，目前尚未重構為使用 SDK。舊版安裝、功能與設定說明請見 [README-legacy.md](README-legacy.md)。舊版無內建登入驗證，勿直接公開部署。
+
+## 開發狀態 / Development status
+
+Alpha 開發版本，公開 API 可能調整。PHP 8.4 語法檢查及 14 項模擬測試已通過；自動化 SQLite 及真實 LLM 網路整合測試仍待補足。
+
+歡迎回報問題、提供檢索案例與改進建議：[GitHub Issues](https://github.com/ddmmbb-2/Pure-PHP-RAG-Engine/issues)。
+
+原有 README 宣告 MIT 授權；目前專案未附獨立 LICENSE 檔案，本次未變更授權。 / The legacy README declares MIT; no standalone LICENSE file is currently present.
