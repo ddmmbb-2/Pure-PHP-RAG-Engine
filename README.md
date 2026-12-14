@@ -2,9 +2,9 @@
 
 **Lightweight, single-file RAG SDK for PHP — no Composer, no embeddings, no vector database.**
 
-以純 PHP 實作的輕量檢索增強生成（RAG）函式庫。透過 LLM 萃取關鍵字，再比對標籤、標題、摘要與完整內文，進行加權排序、時間優先檢索、單次 AI 閱讀與條件式證據萃取，再組合 Context 生成回答。適合既有 PHP 系統、內部知識庫及地端 AI 應用。
+以純 PHP 實作的輕量檢索增強生成（RAG）函式庫。透過 LLM 理解查詢、判斷是否沿用上一輪證據並產生關鍵字，再比對標籤、標題、摘要與完整內文，進行加權排序、時間優先檢索、單次 AI 閱讀與條件式證據萃取，再組合 Context 生成回答。適合既有 PHP 系統、內部知識庫及地端 AI 應用。
 
-**目前版本 / Current version:** SDK v0.1.0-alpha.6 (PHP 8.5 target) · Web Demo v0.1.0-alpha.3 (existing demo)
+**目前版本 / Current version:** SDK v0.1.0-alpha.7 (PHP 8.5 target) · Web Demo v0.1.0-alpha.3 (existing demo)
 
 ## 給 LLM 與 AI Coding Agent 的使用指南 / AI-ready SDK
 
@@ -136,6 +136,38 @@ print_r($result['documents']);
 
 亦可透過 searchDocuments() 或 provider callback 接入其他資料來源。使用 AI 自動萃取關鍵字時，仍需設定 LLM API。
 
+## 對話感知檢索 / Conversational RAG (alpha.7)
+
+在 ask()/getContext() 中，Query Planner 取代原本的關鍵詞萃取呼叫，同時解析追問、獨立問句、搜尋關鍵詞及查詢意圖。原有 search()/extractKeywords() 的純檢索介面保持不變。
+
+| Action | 行為 / Behavior |
+|---|---|
+| REUSE | 既有證據足夠：沿用上輪 Context 與引用，不再讀取原始文件 |
+| EXPAND | 同主題需補充：重新查詢授權來源，保留部分舊文件名額並優先補充未讀候選，重新萃取而非混入舊證據 |
+| SEARCH | 新主題、期間變更或無有效舊資料：重新搜尋及閱讀 |
+
+```php
+// Trusted server-side state, never directly from an HTTP request body.
+// Bind the key to authenticated user/ACL, authorized corpus, revision, conversation.
+$options = [
+    'context_key' => $serverOwnedScopeKey,
+    'previous_context' => $serverStoredContext ?? null,
+    'history' => $serverStoredHistory ?? [],
+    'force_search' => false,
+    'list_max_results' => 30, // Optional; host-controlled upper candidate target.
+];
+// For temporal questions also pass the effective current_time and date range.
+$result = $rag->ask($question, $options);
+$serverStoredContext = $result['conversation_context'];
+echo $result['answer'];
+print_r($result['query_plan']);
+echo $result['retrieval_action'];
+```
+
+宿主必須在權限、資料版本或對話變更時更新 context_key。沒有有效的 key 或上一輪證據時只能 SEARCH；日期範圍、日期（提供 current_time 時）、模型及閱讀設定變更會使舊資料失效。PureRAG 不建立 Session、不持久保存聊天紀錄，無法自行判斷外部資料庫或 ACL 是否變更。日期期間由宿主解析，每一輪傳入有效範圍（包括單純整理追問）。若 provider 本身先行限縮結果，EXPAND 要重新提供可存取的舊文件，才有機會再次閱讀。既有證據不完整時，REUSE 保留警告，不聲稱清單完整。
+
+傳入手動 keywords 或設定 query_planner=false 可沿用原本的檢索路徑；沒有 history/previous_context 的 all 模式不需額外規劃呼叫。query_type 可以是 lookup、list、summary、compare、analysis、format；只有宿主明確設定 list_max_results 時，清單／彙整型查詢才會提高候選上限。此上限不保證完整性。
+
 ## 閱讀模式 / Reading modes
 
 | Mode | 行為 / Behavior |
@@ -149,7 +181,7 @@ $result = $rag->ask($question, ['reading_mode' => 'deep']);
 $result = $rag->ask($question, ['reading_mode' => 'all']);
 ```
 
-正常情況每批只呼叫一次模型；無關批次回傳 SKIP，相關批次回傳 KEEP 加證據。不因某批無關而捨棄同篇其他批次。錯誤與無關分開記錄，證據不會覆寫原文。長文件依 `read_limit`（預設 18000 字元）及 `read_overlap`（預設 300 字元）分批。回傳的 AI evidence 不等於逐字原文，請透過原始文件 ID 追溯。
+正常情況每批只呼叫一次模型；無關批次回傳 SKIP，相關批次回傳 KEEP 加證據。alpha.7 支援結構化輸出前的完整 think 區塊、同行 KEEP: 證據及 SKIP: 原因；一般聊天輸出不被修改。格式異常可重試，截斷則明確標記失敗，不重複相同截斷請求。不因某批無關而捨棄同篇其他批次。錯誤與無關分開記錄，證據不會覆寫原文。長文件依 `read_limit`（預設 18000 字元）及 `read_overlap`（預設 300 字元）分批。回傳的 AI evidence 不等於逐字原文，請透過原始文件 ID 追溯。
 
 ```php
 // Direct evidence extraction for caller-selected documents (no final answer):
@@ -164,6 +196,26 @@ print_r($ctx['reading_stats']);
 print_r($ctx['reading_decisions']);
 print_r($ctx['omitted_evidence']);
 ```
+
+## 資源限制及診斷 / Resource budgets and diagnostics
+
+預設 Context 已提高至 24000 字元；所有以下限制皆為可選設定（null = 不額外限制）。
+
+```php
+$rag = new PureRAG([
+    'model' => 'your-model-name',
+    'context_limit' => 24000,
+    'evidence_max_tokens' => null,
+    'max_reading_calls' => 100,
+    'deadline_ms' => 120000,
+    'max_reading_documents' => 100,
+    'trace' => true,
+]);
+```
+
+deadline_ms 是閱讀階段呼叫前檢查的軟上限，單次請求可能超過；請另設 timeout。達預算上限時回報 unread_batches / unread_documents 與 omitted_evidence，未讀不是 SKIP；若 iterable 尚未遍歷完，未讀總數可能未知。error_type / error_code 提供例外分類及 HTTP 狀態等安全診斷，不直接記錄 API 原始錯誤或金鑰。超出 Context 的證據單元仍完整略過並回報，不偷偷截斷。
+
+長文件切段採 UTF-8 byte offset 掃描，避免配置整篇字元陣列。內建 SQLite 的預設時間為 UTC，addDocument() 可明確提供 created_at；若依本地日曆日期篩選，宿主需先正規化日期。
 
 ## 時間感知檢索 / Temporal-aware RAG
 
@@ -207,7 +259,7 @@ $rag = new PureRAG([
         'tag' => 15, 'title' => 10, 'summary' => 5, 'content' => 3,
     ],
     'time_bonus' => 10,
-    'context_limit' => 6000,
+    'context_limit' => 24000,
     'history_limit' => 4000,
     'strict' => true,
     'trace' => true,
@@ -261,9 +313,13 @@ SetEnv PURERAG_DEMO_ALLOWED_URLS "https://api.openai.com/v1"
 
 原本的 index.php、dataset.php 與 ragforexe/ 保留，仍是獨立舊版實作，目前尚未重構為使用 SDK。舊版安裝、功能與設定說明請見 [README-legacy.md](README-legacy.md)。舊版無內建登入驗證，勿直接公開部署。
 
+## 自動化測試 / Regression tests
+
+執行 `php tests/reading-test.php` 與 `php tests/conversation-test.php`，不需資料庫、API Key 或網路，透過 mocked transport 測試檢索、格式、資源預算與追問決策。測試只使用合成資料。
+
 ## 開發狀態 / Development status
 
-Alpha 開發版本，公開 API 可能調整。本次 SDK 主版以 PHP 8.5 為開發目標；實際本機檢查環境為 PHP 8.4.24，核心語法及 13 項模擬 API 測試通過。時間感知機制已有 PHP 7.2 相容分支版本的實際公告查詢回報：519 份命中縮減為 5 份候選；此為單一測試案例，非通用效能保證。PHP 8.5 實機、SQLite 及真實 LLM 網路整合仍待獨立驗證。現有 Web Demo 與 legacy app 未於本次更新中重構。
+Alpha 開發版本，公開 API 可能調整。本次 SDK 主版以 PHP 8.5 為開發目標；實際本機檢查環境為 PHP 8.4.24，核心語法及 34 項模擬 API 斷言通過（13 項既有回歸測試、21 項新增對話與穩定性測試）。時間感知機制已有 PHP 7.2 相容分支版本的實際公告查詢回報：519 份命中縮減為 5 份候選；此為單一測試案例，非通用效能保證。PHP 8.5 實機、SQLite 及真實 LLM 網路整合仍待獨立驗證。現有 Web Demo 與 legacy app 未於本次更新中重構。
 
 歡迎回報問題、提供檢索案例與改進建議：[GitHub Issues](https://github.com/ddmmbb-2/Pure-PHP-RAG-Engine/issues)。
 
