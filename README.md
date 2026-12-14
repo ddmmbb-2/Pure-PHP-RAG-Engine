@@ -2,9 +2,19 @@
 
 **Lightweight, single-file RAG SDK for PHP — no Composer, no embeddings, no vector database.**
 
-以純 PHP 實作的輕量檢索增強生成（RAG）函式庫。透過 LLM 萃取關鍵字，再比對標籤、標題、摘要與完整內文，進行加權排序及 Context 組合。適合既有 PHP 系統、內部知識庫及地端 AI 應用。
+以純 PHP 實作的輕量檢索增強生成（RAG）函式庫。透過 LLM 萃取關鍵字，再比對標籤、標題、摘要與完整內文，進行加權排序、時間優先檢索、單次 AI 閱讀與條件式證據萃取，再組合 Context 生成回答。適合既有 PHP 系統、內部知識庫及地端 AI 應用。
 
-**目前版本 / Current version:** SDK v0.1.0-alpha.2 · Web Demo v0.1.0-alpha.3
+**目前版本 / Current version:** SDK v0.1.0-alpha.6 (PHP 8.5 target) · Web Demo v0.1.0-alpha.3 (existing demo)
+
+## 給 LLM 與 AI Coding Agent 的使用指南 / AI-ready SDK
+
+**[PureRAG.php](PureRAG.php) 本身就是自包含的整合文件。** 檔案開頭的 `AI / LLM INTEGRATION & MAINTENANCE GUIDE` 包含快速整合範例、自訂 provider、所有主要 API、回傳欄位、日期選項、錯誤處理、安全責任及維護測試原則。不需另外下載 README 才能請 AI 整合。
+
+可將 PHP 檔案及既有應用程式交給 AI，並提供以下指示：
+
+> 請閱讀 PureRAG.php 開頭的 AI / LLM INTEGRATION & MAINTENANCE GUIDE 與實際程式，將它整合至現有專案。保留既有資料庫、介面、權限及附件連結；依需求選擇閱讀模式，若有相對日期查詢，請在應用端解析日期後透過 options 傳入。不要另外架設向量資料庫，不要猜測 API 方法或模型名稱。
+
+The single PHP source includes the integration contract and maintenance guidance. Give your coding assistant that file and your host application; instruct it to preserve your existing data, permissions, and UI.
 
 ## 線上測試 / Live Demo
 
@@ -36,12 +46,16 @@ Bring your own OpenAI-compatible endpoint, key and model. Settings are page-scop
 - AI 自動產生文件標題、摘要、標籤，以及查詢關鍵字 / AI metadata and keyword extraction.
 - 標籤、標題、摘要、內文加權檢索；不需要 embeddings / Weighted lexical retrieval.
 - 可獨立執行純檢索、Context 組合、完整 RAG 問答 / Independent retrieval, context building and answering.
+- 三種閱讀模式：quick、deep（預設）、all；完整分批閱讀與 Unicode 重疊範圍 / Three reading modes and overlapping full-document batches.
+- 單次閱讀內判斷 KEEP／SKIP，無關即結束生成 / Single-pass relevance gating and question-specific evidence extraction.
+- 時間感知排序，查詢期間內的公告優先，保留可設定的跨期候選 / Date-aware ranking and cross-period supplements.
+- 內嵌 AI／LLM 整合與維護指南：僅提供 PureRAG.php 即可讓 AI coding agent 理解 API、資料格式和修改原則。 / Embedded AI integration and maintenance guide.
 - 可調整權重、上下文長度、時間獎勵；支援檢索流程追蹤與引用 / Configurable scoring, context, trace and references.
 - 核心不啟動 PHP Session、不輸出 HTML、不保存對話 / No session or UI side effects; caller-owned history.
 
 ## 系統需求 / Requirements
 
-- PHP 7.4+（建議使用仍受安全支援的 PHP 8.x / a supported PHP 8.x release is recommended）
+- **PHP 8.5**（目前主版開發目標 / main SDK target runtime）。此版不再承諾 PHP 7.2 相容性；舊環境請保留既有相容版。
 - PDO + PDO_SQLite：使用 SQLite 時需要 / for SQLite mode
 - cURL：使用內建 HTTP 傳輸時需要 / for built-in HTTP transport
 - mbstring：建議啟用 / recommended
@@ -122,6 +136,57 @@ print_r($result['documents']);
 
 亦可透過 searchDocuments() 或 provider callback 接入其他資料來源。使用 AI 自動萃取關鍵字時，仍需設定 LLM API。
 
+## 閱讀模式 / Reading modes
+
+| Mode | 行為 / Behavior |
+|---|---|
+| `quick` | 關鍵字排序後直接組裝原文；舊版截斷策略 / Legacy ranked raw context |
+| `deep` (default) | 關鍵字排序，逐批完整閱讀候選文件，KEEP/SKIP 並萃取相關證據 |
+| `all` | 不做關鍵字排序與候選上限，閱讀提供的所有文件；大量文件會增加時間與費用 |
+
+```php
+$result = $rag->ask($question, ['reading_mode' => 'deep']);
+$result = $rag->ask($question, ['reading_mode' => 'all']);
+```
+
+正常情況每批只呼叫一次模型；無關批次回傳 SKIP，相關批次回傳 KEEP 加證據。不因某批無關而捨棄同篇其他批次。錯誤與無關分開記錄，證據不會覆寫原文。長文件依 `read_limit`（預設 18000 字元）及 `read_overlap`（預設 300 字元）分批。回傳的 AI evidence 不等於逐字原文，請透過原始文件 ID 追溯。
+
+```php
+// Direct evidence extraction for caller-selected documents (no final answer):
+$ctx = $rag->extractEvidence($question, $documents, [
+    'context_limit' => 24000,
+    'read_limit' => 18000,
+    'read_overlap' => 300,
+    'strict_relevance' => true,
+    'evidence_retries' => 1,
+]);
+print_r($ctx['reading_stats']);
+print_r($ctx['reading_decisions']);
+print_r($ctx['omitted_evidence']);
+```
+
+## 時間感知檢索 / Temporal-aware RAG
+
+相對日期由應用端依實際時區及問題解析；函式庫不假設使用者時區，也不自動推斷所有日期詞。以本月問題為例：
+
+```php
+$now = new DateTimeImmutable('now', new DateTimeZone('Asia/Taipei'));
+$result = $rag->ask($question, [
+    'current_time' => $now->format('Y-m-d H:i:s P'),
+    'preferred_date_range' => [
+        'start' => $now->format('Y-m-01'),
+        'end' => $now->format('Y-m-t'),
+    ],
+    'outside_date_limit' => 3,
+    'max_results' => 15,
+]);
+print_r($result['date_priority']);
+```
+
+將公告日期映射至文件的 `created_at`。日期區間（YYYY-MM-DD，含起訖日）在排序與候選上限之前優先套用；若期間內有命中，最多補充指定數量的跨期文件；若無命中則回退一般排序。未指定期間時沿用一般排序。公告日期不是實際事件日期，仍由 AI 判斷正文中的事件時間；候選與 Context 上限可能使清單不完整。`all` 模式不套用日期候選上限。
+
+上述時間選項屬於每次查詢的 options，不是建構器設定。請不要對無時間限制的問題一律套用本月範圍。
+
 ## 檢索演算法 / Retrieval algorithm
 
 | 欄位 / Field | 預設權重 / Default |
@@ -134,7 +199,7 @@ print_r($result['documents']);
 
 每個關鍵字在同一欄位只計分一次。**即使標籤、標題及摘要均未命中，只要內文命中仍可成為候選文件。** 先計算基礎分，再依候選文件建立時間加分，最後排序並選取文件組合 Context。
 
-This approach prioritizes metadata while retaining full-content lexical matching. It is not embedding-based semantic search; the LLM extracts query keywords and generates the final answer.
+This approach prioritizes metadata while retaining full-content lexical matching. It is not embedding-based semantic search. In deep/all modes, the LLM reads each supplied batch, decides relevance and extracts evidence before the final answer.
 
 ```php
 $rag = new PureRAG([
@@ -163,7 +228,8 @@ Context 與 history 上限為字元數，非 token 數。預設 strict 模式要
 | generateMetadata() | 生成標題、摘要、標籤 / Generate metadata |
 | extractKeywords() | 萃取關鍵字 / Extract keywords |
 | search(), searchByKeywords(), searchDocuments() | 檢索 / Retrieve |
-| getContext(), buildContext() | 組合上下文 / Assemble context |
+| getContext(), buildContext() | 依模式組合上下文；buildContext 不呼叫模型 / Assemble context; buildContext is offline |
+| extractEvidence() | 對自訂候選文件進行單次閱讀與證據萃取 / Extract evidence from caller-selected documents |
 | ask() | 完整 RAG 問答 / RAG question answering |
 | chat() | 一般 LLM 對話 / Chat |
 | getTrace() | 檢索與呼叫紀錄 / Debug trace |
@@ -197,7 +263,7 @@ SetEnv PURERAG_DEMO_ALLOWED_URLS "https://api.openai.com/v1"
 
 ## 開發狀態 / Development status
 
-Alpha 開發版本，公開 API 可能調整。PHP 8.4 語法檢查及 14 項模擬測試已通過；自動化 SQLite 及真實 LLM 網路整合測試仍待補足。
+Alpha 開發版本，公開 API 可能調整。本次 SDK 主版以 PHP 8.5 為開發目標；實際本機檢查環境為 PHP 8.4.24，核心語法及 13 項模擬 API 測試通過。時間感知機制已有 PHP 7.2 相容分支版本的實際公告查詢回報：519 份命中縮減為 5 份候選；此為單一測試案例，非通用效能保證。PHP 8.5 實機、SQLite 及真實 LLM 網路整合仍待獨立驗證。現有 Web Demo 與 legacy app 未於本次更新中重構。
 
 歡迎回報問題、提供檢索案例與改進建議：[GitHub Issues](https://github.com/ddmmbb-2/Pure-PHP-RAG-Engine/issues)。
 
