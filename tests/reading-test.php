@@ -36,4 +36,3 @@ $x=$r->ask('分享會',['documents'=>[['id'=>5,'title'=>'分享會','content'=>'
 check($x['incomplete_evidence'] && !$x['has_context'] && strpos($answerPayload[0]['content'],'Acknowledge this limitation')!==false,'final answer warned of read failure');
 $x=$r->getContext('分享會',['documents'=>[['id'=>7,'title'=>'no match','content'=>'證據']],'reading_mode'=>'all']);
 check(count($x['references'])===1,'all mode bypasses keyword filtering');
-
