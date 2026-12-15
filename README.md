@@ -329,4 +329,8 @@ Alpha 開發版本，公開 API 可能調整。本次 SDK 主版以 PHP 8.5 為�
 
 歡迎回報問題、提供檢索案例與改進建議：[GitHub Issues](https://github.com/ddmmbb-2/Pure-PHP-RAG-Engine/issues)。
 
-原有 README 宣告 MIT 授權；目前專案未附獨立 LICENSE 檔案，本次未變更授權。 / The legacy README declares MIT; no standalone LICENSE file is currently present.
+## 授權 / License
+
+本專案採用 MIT License，允許自由使用、修改、散布及商業使用，惟須保留原始著作權及授權聲明。詳細條款請見 [LICENSE](LICENSE)。
+
+Licensed under the MIT License. See [LICENSE](LICENSE) for details.
