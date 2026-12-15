@@ -1,6 +1,6 @@
 <?php
 /**
- * PureRAG — single-file PHP RAG library, v0.1.0-alpha.8
+ * PureRAG — single-file PHP RAG library, v0.1.0-alpha.8.1 (temporal evidence)
  * PHP 8.5 target; PDO_SQLite for SQLite; cURL for built-in HTTP transport.
  * mbstring recommended (Unicode fallback included).
  * No session, HTML output, request handling, Composer or global settings.
@@ -158,6 +158,12 @@
  *   unread, failed and partial documents remain eligible for retry.
  *   KEEP: inline and SKIP: reason are accepted; ambiguous output retries.
  *   Batch errors carry safe error_type/error_code, not raw response or secrets.
+ * - Optional preserve_temporal_evidence=true: every KEEP must contain a TIME:
+ *   line with categorized event dates/periods/status (or NONE if absent),
+ *   followed by evidence. The actual document_created_at is included separately
+ *   in final context and references. temporal_context is null for NONE.
+ *   Missing/malformed TIME uses existing format retry/error handling.
+ *   This does not verify the model has captured every date.
  * - Built-in SQLite timestamps default to UTC; caller may supply created_at on
  *   addDocument. For local calendar filtering normalize dates at the host boundary.
  *
@@ -177,7 +183,7 @@ declare(strict_types=1);
 
 final class PureRAG
 {
-    public const VERSION = '0.1.0-alpha.8';
+    public const VERSION = '0.1.0-alpha.8.1';
     private array $config;
     private ?PDO $db = null;
     private bool $initialized = false;
@@ -201,6 +207,7 @@ final class PureRAG
             'evidence_max_tokens' => null, 'max_reading_calls' => null, 'deadline_ms' => null,
             'max_reading_documents' => null, 'list_max_results' => null, 'query_planner' => true,
             'context_secret' => null, 'strip_answer_thinking' => true,
+            'preserve_temporal_evidence' => false,
         ];
         $this->config = array_replace($defaults, $config);
         $secret = $this->config['context_secret'];
@@ -822,7 +829,7 @@ final class PureRAG
     private function readingOptions(array $options): array
     {
         $cfg = [];
-        foreach (['reading_mode','read_limit','read_overlap','strict_relevance','evidence_retries','evidence_temperature','evidence_max_tokens','max_reading_calls','deadline_ms','max_reading_documents'] as $key) {
+        foreach (['reading_mode','read_limit','read_overlap','strict_relevance','evidence_retries','evidence_temperature','evidence_max_tokens','max_reading_calls','deadline_ms','max_reading_documents','preserve_temporal_evidence'] as $key) {
             $cfg[$key] = $options[$key] ?? $this->config[$key];
         }
         if (!in_array($cfg['reading_mode'], ['quick','deep','all'], true)) throw new InvalidArgumentException('Invalid reading_mode.');
@@ -830,6 +837,7 @@ final class PureRAG
         if (!is_int($cfg['read_overlap']) || $cfg['read_overlap'] < 0 || $cfg['read_overlap'] >= $cfg['read_limit']) throw new InvalidArgumentException('read_overlap must be >= 0 and < read_limit.');
         if (!is_int($cfg['evidence_retries']) || $cfg['evidence_retries'] < 0 || $cfg['evidence_retries'] > 3) throw new InvalidArgumentException('evidence_retries must be 0–3.');
         if (!is_bool($cfg['strict_relevance'])) throw new InvalidArgumentException('strict_relevance must be boolean.');
+        if (!is_bool($cfg['preserve_temporal_evidence'])) throw new InvalidArgumentException('preserve_temporal_evidence must be boolean.');
         if (!is_numeric($cfg['evidence_temperature']) || !is_finite((float)$cfg['evidence_temperature']) || $cfg['evidence_temperature'] < 0 || $cfg['evidence_temperature'] > 2) throw new InvalidArgumentException('Invalid evidence_temperature.');
         foreach (['evidence_max_tokens','max_reading_calls','deadline_ms','max_reading_documents'] as $key) {
             if ($cfg[$key] !== null && (!is_int($cfg[$key]) || $cfg[$key] < 1)) throw new InvalidArgumentException($key.' must be null or a positive integer.');
@@ -861,14 +869,22 @@ final class PureRAG
         }
     }
 
-    private static function parseEvidence(string $raw): array
+    private static function parseEvidence(string $raw, bool $preserveTime = false): array
     {
         $raw = self::structuredText($raw);
         if (preg_match('/\A```(?:text|plaintext|markdown)?[ \t]*\R([\s\S]*?)\R```\z/i', $raw, $m)) $raw = trim($m[1]);
         if (preg_match('/\A(?:SKIP|NO_RELEVANT_CONTENT)(?:[。.!]|[ \t]*[:：][^\r\n]+)?\z/iu', $raw) && !preg_match('/\bKEEP\b/i', $raw)) return ['decision'=>'SKIP','text'=>''];
         if (preg_match('/\AKEEP(?:[ \t]*[:：][ \t]*|[。.!]?[ \t]*\R)([\s\S]+)\z/iu', $raw, $m)) {
             $evidence = trim($m[1]);
-            if ($evidence !== '' && !preg_match('/(?:\A|\R)[ \t]*(?:SKIP|NO_RELEVANT_CONTENT|KEEP)(?:[。.!]?\s*\z|[ \t]*[:：])/u', $evidence)) return ['decision'=>'KEEP','text'=>$evidence];
+            if ($evidence !== '' && !preg_match('/(?:\A|\R)[ \t]*(?:SKIP|NO_RELEVANT_CONTENT|KEEP)(?:[。.!]?\s*\z|[ \t]*[:：])/u', $evidence)) {
+                if (!$preserveTime) return ['decision'=>'KEEP','text'=>$evidence];
+                if (!preg_match('/\A(?:TIME|時間類別|時間)[ \t]*[:：][ \t]*([^\r\n]+)\R([\s\S]+)\z/iu', $evidence, $time)) {
+                    throw new UnexpectedValueException('Missing TIME line in KEEP evidence.');
+                }
+                $temporal = trim($time[1]); $body = trim($time[2]);
+                if ($temporal === '' || $body === '') throw new UnexpectedValueException('Empty TIME or evidence body.');
+                return ['decision'=>'KEEP','text'=>$body,'temporal_context'=>strcasecmp($temporal,'NONE') === 0 ? null : $temporal];
+            }
         }
         throw new UnexpectedValueException('Invalid KEEP/SKIP evidence format.');
     }
@@ -901,6 +917,9 @@ final class PureRAG
         if ($temporal['current_time'] !== null || $temporal['preferred_date_range'] !== null) {
             $prompt .= ' Use current_time and the requested period to resolve relative dates. Publication date (document_created_at) is not necessarily the event date. Keep older publications if their content establishes relevant facts within the requested period, and distinguish actual events from predictions, planned events, cancellations, and explicit negative evidence. Do not retain unrelated old events merely because the topic matches. Preserve uncertainty and exact dates.';
         }
+        if ($cfg['preserve_temporal_evidence']) {
+            $prompt .= "\nTEMPORAL EVIDENCE IS MANDATORY FOR EVERY KEEP, even when the user does not ask about dates. Preserve every time condition associated with retained facts; do not detach a policy, event, amount, or action from its applicable period. Include explicit dates, years/months, time of day, ranges (both endpoints), deadlines, effective/expiry dates, recurring schedules, durations and relative expressions where relevant. Distinguish categories such as event/actual occurrence, planned/expected event, registration/deadline, effective date, applicability/validity period, cancellation/extension, recurring schedule and historical period. Label each with its subject and exact source wording/date; preserve planned, cancelled, completed or uncertain status if stated. The title may contain a time qualifier. document_created_at is source metadata, NOT an event date. Resolve relative expressions only when the document supplies a reliable anchor; otherwise preserve the original expression and state that its anchor is unclear. Never invent a year, time, end date, timezone or status. Do not keep unrelated facts merely because they contain dates.\nFor KEEP, the first evidence line MUST be TIME: followed by categorized time facts in the question language, separated by semicolons, or TIME: NONE if no time conditions are stated for the retained facts. On subsequent lines give the actual evidence, retaining dates next to the associated facts as well. Output format: KEEP\nTIME: category + subject + original date or period; category + subject + deadline\nEvidence text. SKIP remains unchanged. Do not use the current time as an event date.";
+        }
         foreach ($documents as $row) {
             if (!is_array($row)) throw new InvalidArgumentException('Document must be an array.');
             $doc = $this->normalize($row);
@@ -927,7 +946,7 @@ final class PureRAG
                     if ($attempt) ++$stats['format_retries'];
                     ++$stats['reading_api_calls']; $stats['reading_chars'] += $part['end'] - $part['start'] + 1;
                     try {
-                        $raw = $this->complete([['role'=>'system','content'=>$prompt . ($attempt ? ' Previous format invalid. Output only SKIP or KEEP followed by evidence.' : '')],['role'=>'user','content'=>$payload]], (float)$cfg['evidence_temperature'], true, $cfg['evidence_max_tokens']);
+                        $raw = $this->complete([['role'=>'system','content'=>$prompt . ($attempt ? ($cfg['preserve_temporal_evidence'] ? ' Previous format invalid. Output only SKIP or KEEP, then TIME: ... on its own line, then evidence.' : ' Previous format invalid. Output only SKIP or KEEP followed by evidence.') : '')],['role'=>'user','content'=>$payload]], (float)$cfg['evidence_temperature'], true, $cfg['evidence_max_tokens']);
                     } catch (InvalidArgumentException $e) { throw $e; }
                     catch (Exception $e) {
                         $error = self::evidenceError($e);
@@ -935,7 +954,7 @@ final class PureRAG
                         if ($error['error_code'] === 'empty_output' && $attempt < $cfg['evidence_retries']) continue;
                         break;
                     }
-                    try { $parsed = self::parseEvidence($raw); $error = []; break; }
+                    try { $parsed = self::parseEvidence($raw, $cfg['preserve_temporal_evidence']); $error = []; break; }
                     catch (UnexpectedValueException $e) { $error = self::evidenceError($e); }
                 }
                 $decision = $parsed['decision'] ?? (($error['error_code'] ?? '') === 'reading_budget' ? 'UNREAD' : 'ERROR');
@@ -945,8 +964,14 @@ final class PureRAG
                 elseif ($decision === 'SKIP') { ++$stats['skipped_batches']; }
                 else {
                     $stats['evidence_chars'] += self::length($parsed['text']);
-                    $units[] = ['id'=>$doc['id'],'title'=>$doc['title'],'content'=>$parsed['text'],'type'=>'ai_evidence',
+                    $unit = ['id'=>$doc['id'],'title'=>$doc['title'],'content'=>$parsed['text'],'type'=>'ai_evidence',
                         'original_range'=>[$part['start'],$part['end']],'final_score'=>$row['final_score'] ?? null];
+                    if ($cfg['preserve_temporal_evidence']) {
+                        $unit['document_created_at'] = $doc['created_at'];
+                        $unit['temporal_context'] = $parsed['temporal_context'];
+                        $stats['evidence_chars'] += self::length($parsed['temporal_context'] ?? '');
+                    }
+                    $units[] = $unit;
                 }
             }
             $state = $errors ? ($units ? 'partial' : 'error') : ($units ? 'kept' : 'skipped');
@@ -969,7 +994,12 @@ final class PureRAG
         for ($i=0; $i<$max; ++$i) foreach ($groups as $group) {
             if (!isset($group[$i])) continue;
             $ref = $group[$i]; $citation = 'D'.(count($refs)+1);
-            $block = '['.$citation.'] '.$ref['title'].' (AI-extracted evidence; original chars '.implode('–',$ref['original_range']).")\n".$ref['content']."\n\n";
+            $block = '['.$citation.'] '.$ref['title'].' (AI-extracted evidence; original chars '.implode('–',$ref['original_range']).")\n";
+            if (array_key_exists('temporal_context', $ref)) {
+                $block .= 'Document publication/creation metadata (not event date): '.($ref['document_created_at'] !== '' ? $ref['document_created_at'] : 'unknown')."\n";
+                $block .= 'Temporal evidence: '.($ref['temporal_context'] ?? 'No time condition identified in this extract')."\n";
+            }
+            $block .= $ref['content']."\n\n";
             $cost = self::length($block);
             if ($used + $cost > $limit) { $omitted[] = ['id'=>$ref['id'],'original_range'=>$ref['original_range']]; continue; }
             $context .= $block; $used += $cost;
@@ -1151,6 +1181,7 @@ final class PureRAG
         if ($incomplete) $messages[0]['content'] .= ' Some candidate evidence could not be read or included due to limits. Acknowledge this limitation; never treat unavailable evidence as proof of absence.';
         $temporal = $this->temporalContext($options);
         if ($temporal['current_time'] !== null || $temporal['preferred_date_range'] !== null) $messages[0]['content'] .= ' Use the supplied current time and requested period. Distinguish publication date from actual event date; do not present expected, cancelled, or not-yet-completed events as completed.';
+        if ($options['preserve_temporal_evidence'] ?? $this->config['preserve_temporal_evidence']) $messages[0]['content'] .= ' Retain the time qualifiers of each cited fact even if the question is not explicitly about time. State relevant dates, validity periods, deadlines and event status next to the facts they qualify; distinguish source creation/publication metadata from event dates. Do not infer current validity from publication date alone or invent missing dates. If evidence conflicts, describe the dated versions and uncertainty.';
         if (!empty($ctx['date_priority']['omitted_candidates']) || !empty($ctx['candidate_omissions']) || !empty($ctx['prior_incomplete'])) $messages[0]['content'] .= ' Only a subset of matching documents was read; do not claim the resulting list is exhaustive.';
         $messages[] = ['role'=>'user','content'=>self::json(['question'=>$query,'standalone_query'=>$ctx['query_plan']['standalone_query'], 'reference_documents'=>$ctx['context']]+$temporal)];
         // Still call the model for a language-appropriate insufficient-data answer.

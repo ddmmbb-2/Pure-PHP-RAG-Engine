@@ -4,7 +4,7 @@
 
 以純 PHP 實作的輕量檢索增強生成（RAG）函式庫。透過 LLM 理解查詢、判斷是否沿用上一輪證據並產生關鍵字，再比對標籤、標題、摘要與完整內文，進行加權排序、時間優先檢索、單次 AI 閱讀與條件式證據萃取，再組合 Context 生成回答。適合既有 PHP 系統、內部知識庫及地端 AI 應用。
 
-**目前版本 / Current version:** SDK v0.1.0-alpha.8 (PHP 8.5 target) · Web Demo v0.1.0-alpha.3 (existing demo)
+**目前版本 / Current version:** SDK v0.1.0-alpha.8.1 (PHP 8.5 target) · Web Demo v0.1.0-alpha.3 (existing demo)
 
 ## 給 LLM 與 AI Coding Agent 的使用指南 / AI-ready SDK
 
@@ -219,6 +219,26 @@ deadline_ms 是閱讀階段呼叫前檢查的軟上限，單次請求可能超�
 
 長文件切段採 UTF-8 byte offset 掃描，避免配置整篇字元陣列。內建 SQLite 的預設時間為 UTC，addDocument() 可明確提供 created_at；若依本地日曆日期篩選，宿主需先正規化日期。
 
+## 時間證據保留 / Temporal evidence preservation (alpha.8.1)
+
+日期排序與證據萃取是不同的工作。即使使用者沒有詢問日期，相關事實的有效期間、截止日、活動日期、實施日期、排程、延期或取消等時間條件也應隨證據保留。
+
+```php
+$rag = new PureRAG([
+    'base_url' => 'http://127.0.0.1:11434/v1',
+    'model' => 'YOUR_MODEL_ID',
+    'preserve_temporal_evidence' => true,
+]);
+```
+
+也可在 ask()、getContext() 或 extractEvidence() 的 options 中設定此布林值。預設 false 以維持既有整合的輸出格式；公告、制度、法規與時效性知識庫建議啟用。適用於 deep / all 的 AI 證據閱讀；quick 不執行萃取。
+
+啟用時，KEEP 必須在首行後附上獨立的 TIME: 欄位，包含與保留事實關聯的時間類別、對象及原始日期或期間；無時間條件則為 TIME: NONE。SKIP 不變。格式不符使用原有重試與錯誤記錄機制。參考文件新增 temporal_context（NONE 時為 null）及 document_created_at，兩者亦納入最終 Context；發文日期不能直接視為事件日期。模型應保留相對時間的原始語意，不可憑空推斷缺失日期或事件狀態。
+
+正常情況不新增 LLM 呼叫階段，但格式重試可能增加呼叫，時間欄位也會占用 Context 額度。版本或此設定變更會使舊 HMAC Context 快取失效；REUSE 保留既有時間證據。此機制驗證格式而非日期事實，無法保證模型完全不遺漏或誤讀時間。
+
+Temporal preservation is opt-in and keeps the existing KEEP/SKIP contract when disabled. When enabled, every KEEP requires a categorized TIME line, or TIME: NONE, followed by evidence. Publication metadata and temporal qualifiers are retained separately in references and the final context. No extra normal-stage LLM call; malformed output follows existing retry limits.
+
 ## 時間感知檢索 / Temporal-aware RAG
 
 相對日期由應用端依實際時區及問題解析；函式庫不假設使用者時區，也不自動推斷所有日期詞。以本月問題為例：
@@ -334,3 +354,8 @@ Alpha 開發版本，公開 API 可能調整。本次 SDK 主版以 PHP 8.5 為�
 本專案採用 MIT License，允許自由使用、修改、散布及商業使用，惟須保留原始著作權及授權聲明。詳細條款請見 [LICENSE](LICENSE)。
 
 Licensed under the MIT License. See [LICENSE](LICENSE) for details.
+
+
+### alpha.8.1 驗證 / Validation
+
+PHP 8.4.24 語法檢查及 8 項新增模擬 transport 斷言通過：TIME 格式重試、時間類別、發文日期、回答 Context、REUSE、NONE、舊格式及錯誤處理。PHP 8.5 實機與真實 LLM 尚未在本次更新中驗證。
