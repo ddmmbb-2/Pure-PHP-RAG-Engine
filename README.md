@@ -4,7 +4,7 @@
 
 以純 PHP 實作的輕量檢索增強生成（RAG）函式庫。透過 LLM 理解查詢、判斷是否沿用上一輪證據並產生基本與廣域關鍵字，再比對標籤、標題、摘要與完整內文，進行加權排序、時間優先檢索、LLM 候選文件集中挑選、全文閱讀與條件式證據萃取，再組合 Context 生成回答。適合既有 PHP 系統、內部知識庫及地端 AI 應用。
 
-**目前版本 / Current version:** SDK v0.1.0-alpha.9 (PHP 8.5 target) · Web Demo v0.1.0-alpha.3 (existing demo)
+**目前版本 / Current version:** SDK v0.1.0-alpha.9 (PHP 8.5 target) · Web Demo v0.1.0-alpha.4
 
 ## 給 LLM 與 AI Coding Agent 的使用指南 / AI-ready SDK
 
@@ -22,6 +22,9 @@ The single PHP source includes the integration contract and maintenance guidance
 
 - 直接在網頁填寫 OpenAI-compatible API Base URL、API Key 與模型；可抓取模型清單並測試連線。
 - 支援 TXT 或貼上文字建檔、AI 產生標題／摘要／標籤、文件管理、純檢索、完整 RAG 問答及 Debug Trace。
+- Web Demo alpha.4 支援 SDK alpha.9：可調整候選文件上限、基本／廣域關鍵字上限、廣域權重、集中挑選開關及挑選清單字元上限。
+- 檢索結果分別顯示基本及廣域關鍵字與命中分數；完整問答顯示候選挑選前後數量、文件明細、保護保留與降級狀態、全文閱讀統計及證據不完整警告。只檢索與手動檢索不執行 LLM 集中挑選。
+- GitHub 的 Demo 原始碼已更新；線上測試站須由站方部署同版 demo.php 與 PureRAG.php 才能使用新功能。
 - API 設定僅在當前頁面使用；Demo 不將其寫入 Session、SQLite 或設定檔。重新整理即重設設定。
 - 知識庫依 PHP Session 隔離，SQLite 存放於伺服器暫存目錄。不同瀏覽器通常有各自的知識庫；同一 Session 的分頁共用資料。
 - Demo 非永久知識庫服務，請只使用非敏感測試資料。API Key 會經由 Demo 伺服器轉送至指定 LLM 服務；請確認信任主機及 API 服務。公開站點可限制允許的 API 網址。
@@ -380,7 +383,7 @@ alpha.9 新增 `php PureRAG-alpha9-tests.php`，涵蓋雙層關鍵字、候選�
 
 ## 開發狀態 / Development status
 
-Alpha 開發版本，公開 API 可能調整。alpha.9 已通過 PHP 語法檢查與 42 項新增模擬測試；尚未驗證真實 LLM、PHP 8.5 或外部 Wiki 插件整合。以下為先前版本驗證紀錄。本次 SDK 主版以 PHP 8.5 為開發目標；實際本機檢查環境為 PHP 8.4.24，核心語法及 55 項模擬 API 斷言通過（13 項閱讀測試、42 項對話與安全容錯測試）。時間感知機制已有 PHP 7.2 相容分支版本的實際公告查詢回報：519 份命中縮減為 5 份候選；此為單一測試案例，非通用效能保證。PHP 8.5 實機、SQLite 及真實 LLM 網路整合仍待獨立驗證。現有 Web Demo 與 legacy app 未於本次更新中重構。
+Alpha 開發版本，公開 API 可能調整。alpha.9 已通過 PHP 語法檢查與 42 項新增模擬測試；尚未驗證真實 LLM、PHP 8.5 或外部 Wiki 插件整合。以下為先前版本驗證紀錄。本次 SDK 主版以 PHP 8.5 為開發目標；實際本機檢查環境為 PHP 8.4.24，核心語法及 55 項模擬 API 斷言通過（13 項閱讀測試、42 項對話與安全容錯測試）。時間感知機制已有 PHP 7.2 相容分支版本的實際公告查詢回報：519 份命中縮減為 5 份候選；此為單一測試案例，非通用效能保證。PHP 8.5 實機、SQLite 及真實 LLM 網路整合仍待獨立驗證。Web Demo 已另行更新為 alpha.4，legacy app 保留原樣；Demo 的瀏覽器與真實 LLM 整合仍需實機驗證。
 
 歡迎回報問題、提供檢索案例與改進建議：[GitHub Issues](https://github.com/ddmmbb-2/Pure-PHP-RAG-Engine/issues)。
 
