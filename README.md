@@ -2,9 +2,9 @@
 
 **Lightweight, single-file RAG SDK for PHP — no Composer, no embeddings, no vector database.**
 
-以純 PHP 實作的輕量檢索增強生成（RAG）函式庫。透過 LLM 理解查詢、判斷是否沿用上一輪證據並產生關鍵字，再比對標籤、標題、摘要與完整內文，進行加權排序、時間優先檢索、單次 AI 閱讀與條件式證據萃取，再組合 Context 生成回答。適合既有 PHP 系統、內部知識庫及地端 AI 應用。
+以純 PHP 實作的輕量檢索增強生成（RAG）函式庫。透過 LLM 理解查詢、判斷是否沿用上一輪證據並產生基本與廣域關鍵字，再比對標籤、標題、摘要與完整內文，進行加權排序、時間優先檢索、LLM 候選文件集中挑選、全文閱讀與條件式證據萃取，再組合 Context 生成回答。適合既有 PHP 系統、內部知識庫及地端 AI 應用。
 
-**目前版本 / Current version:** SDK v0.1.0-alpha.8.1 (PHP 8.5 target) · Web Demo v0.1.0-alpha.3 (existing demo)
+**目前版本 / Current version:** SDK v0.1.0-alpha.9 (PHP 8.5 target) · Web Demo v0.1.0-alpha.3 (existing demo)
 
 ## 給 LLM 與 AI Coding Agent 的使用指南 / AI-ready SDK
 
@@ -33,6 +33,7 @@ Bring your own OpenAI-compatible endpoint, key and model. Settings are page-scop
 | File | 用途 / Purpose |
 |---|---|
 | [PureRAG.php](PureRAG.php) · [Raw](https://raw.githubusercontent.com/ddmmbb-2/Pure-PHP-RAG-Engine/main/PureRAG.php) | 單檔 SDK / Single-file library |
+| [PureRAG-alpha9-tests.php](PureRAG-alpha9-tests.php) | alpha.9 模擬回歸測試 / Mocked regression tests |
 | [demo.php](demo.php) · [Raw](https://raw.githubusercontent.com/ddmmbb-2/Pure-PHP-RAG-Engine/main/demo.php) | Web Demo / 網頁測試介面 |
 | [Download ZIP](https://github.com/ddmmbb-2/Pure-PHP-RAG-Engine/archive/refs/heads/main.zip) | 完整專案 / Repository archive |
 
@@ -44,7 +45,8 @@ Bring your own OpenAI-compatible endpoint, key and model. Settings are page-scop
 - 統一 OpenAI-compatible API：支援符合協定的 OpenAI、Ollama、llama.cpp 等服務 / Unified OpenAI-compatible API.
 - SQLite、自訂 PDO 連線、外部文件陣列或自訂 provider / Flexible document sources.
 - AI 自動產生文件標題、摘要、標籤，以及查詢關鍵字 / AI metadata and keyword extraction.
-- 標籤、標題、摘要、內文加權檢索；不需要 embeddings / Weighted lexical retrieval.
+- 基本與廣域關鍵字雙層加權檢索；同義詞、替代用語與相關狀態擴展召回，不需要 embeddings / Two-tier query expansion and weighted lexical retrieval.
+- LLM 集中挑選候選文件：只使用標題、摘要、標籤及發文日期，保留可能相關的文件，再閱讀完整原文 / LLM metadata-based candidate selection before full-text evidence extraction.
 - 可獨立執行純檢索、Context 組合、完整 RAG 問答 / Independent retrieval, context building and answering.
 - 三種閱讀模式：quick、deep（預設）、all；完整分批閱讀與 Unicode 重疊範圍 / Three reading modes and overlapping full-document batches.
 - 單次閱讀內判斷 KEEP／SKIP，無關即結束生成 / Single-pass relevance gating and question-specific evidence extraction.
@@ -175,7 +177,7 @@ echo $result['retrieval_action'];
 | Mode | 行為 / Behavior |
 |---|---|
 | `quick` | 關鍵字排序後直接組裝原文；舊版截斷策略 / Legacy ranked raw context |
-| `deep` (default) | 關鍵字排序，逐批完整閱讀候選文件，KEEP/SKIP 並萃取相關證據 |
+| `deep` (default) | 雙層關鍵字排序，LLM 集中挑選候選文件，再逐篇完整閱讀，KEEP/SKIP 並萃取相關證據 |
 | `all` | 不做關鍵字排序與候選上限，閱讀提供的所有文件；大量文件會增加時間與費用 |
 
 ```php
@@ -261,6 +263,38 @@ print_r($result['date_priority']);
 
 上述時間選項屬於每次查詢的 options，不是建構器設定。請不要對無時間限制的問題一律套用本月範圍。
 
+## alpha.9：雙層關鍵字與候選文件挑選 / Query expansion and candidate selection
+
+流程：文件入庫（標題、摘要、標籤、日期標籤、原文）→ LLM 問題分析（基本／廣域關鍵字）→ PHP 加權檢索與排序 → LLM 集中挑選候選文件 → 逐篇全文閱讀與證據萃取 → 組合 Context → 最終回答。
+
+```php
+$rag = new PureRAG([
+    'model' => 'your-model-name',
+    'max_keywords' => 12,
+    'max_expanded_keywords' => 24,
+    'expanded_keyword_weight' => 0.5,
+    'max_results' => 50,
+    'candidate_selection' => true,
+    'candidate_selection_limit' => 18000,
+]);
+```
+
+基本關鍵字維持原評分，廣域關鍵字預設使用 50% 權重；重複詞以基本關鍵字計分。廣域關鍵字有助於召回不同措辭的文件，但可能增加無關命中，實際召回率及速度需依資料與模型測試。
+
+預設 deep 模式先以候選文件的標題、摘要、標籤與發文日期進行集中挑選，不傳入正文。提示模型保留可能相關或無法確定的文件；缺少摘要、基本關鍵字僅命中內文、EXPAND 舊引用等情況提供保護。挑選格式無效、不完整、全部排除、截斷或 API 失敗時，該批退回全文閱讀；大型清單依字元上限分批。挑選仍可能誤判，不可將排除結果視為不存在證據或知識庫完整性的證明。
+
+保留原始全文，read_limit 以內一次完整閱讀，超長文件分批且完整遍歷；每批仍採 KEEP/SKIP 證據萃取。quick、all 與純檢索不執行集中挑選。extractEvidence() 維持直接閱讀所有傳入文件的預設行為，可在 options 明確設定 candidate_selection=true 啟用有限候選清單的挑選。
+
+### 向下相容 / Backward compatibility
+
+- 保留既有公開方法、資料庫結構及原始文件，不需重新入庫。
+- extractKeywords() 保留基本關鍵字陣列；新增 extractKeywordGroups() 取得兩組關鍵字。search() 回傳額外 expanded_keywords；手動搜尋可透過 options 指定 expanded_keywords。
+- 自訂 provider 可能收到兩組關鍵字的聯集，請使用 OR 語意召回授權文件。
+- 舊版已簽署對話 Context 更新後需重新檢索。
+- 設定 candidate_selection=false 與 max_expanded_keywords=0 可停用兩項新增功能。
+
+No schema migration or re-indexing is required. Deep mode screens metadata conservatively before full-document reading. Invalid selection falls back to reading the batch. The standalone retrieval methods retain their existing interfaces; expanded keywords are exposed separately.
+
 ## 檢索演算法 / Retrieval algorithm
 
 | 欄位 / Field | 預設權重 / Default |
@@ -271,9 +305,9 @@ print_r($result['date_priority']);
 | 內文包含 / Content contains | +3 |
 | 時間獎勵 / Recency bonus | 最高 / Up to +10 |
 
-每個關鍵字在同一欄位只計分一次。**即使標籤、標題及摘要均未命中，只要內文命中仍可成為候選文件。** 先計算基礎分，再依候選文件建立時間加分，最後排序並選取文件組合 Context。
+每個關鍵字在同一欄位只計分一次；廣域關鍵字預設乘以 0.5，時間加分機制不變。**即使標籤、標題及摘要均未命中，只要內文命中仍可成為候選文件。** 先計算基礎分，再依候選文件建立時間加分，最後排序並選取文件組合 Context。
 
-This approach prioritizes metadata while retaining full-content lexical matching. It is not embedding-based semantic search. In deep/all modes, the LLM reads each supplied batch, decides relevance and extracts evidence before the final answer.
+This approach prioritizes metadata while retaining full-content lexical matching. It is not embedding-based semantic search. In deep mode, metadata-based selection precedes full-text reading; in all mode, every supplied document is read. The LLM decides relevance and extracts evidence before the final answer.
 
 ```php
 $rag = new PureRAG([
@@ -300,7 +334,8 @@ Context 與 history 上限為字元數，非 token 數。預設 strict 模式要
 | getDocument(), listDocuments() | 文件讀取 / Read documents |
 | getAttachments() | 查詢附件紀錄 / Read attachment records |
 | generateMetadata() | 生成標題、摘要、標籤 / Generate metadata |
-| extractKeywords() | 萃取關鍵字 / Extract keywords |
+| extractKeywords() | 萃取基本關鍵字（舊陣列介面） / Extract core keywords |
+| extractKeywordGroups() | 萃取基本及廣域關鍵字 / Extract both keyword groups |
 | search(), searchByKeywords(), searchDocuments() | 檢索 / Retrieve |
 | getContext(), buildContext() | 依模式組合上下文；buildContext 不呼叫模型 / Assemble context; buildContext is offline |
 | extractEvidence() | 對自訂候選文件進行單次閱讀與證據萃取 / Extract evidence from caller-selected documents |
@@ -337,7 +372,7 @@ SetEnv PURERAG_DEMO_ALLOWED_URLS "https://api.openai.com/v1"
 
 ## 自動化測試 / Regression tests
 
-執行 `php tests/reading-test.php` 與 `php tests/conversation-test.php`，不需資料庫、API Key 或網路，透過 mocked transport 測試檢索、格式、資源預算與追問決策。測試只使用合成資料。
+alpha.9 新增 `php PureRAG-alpha9-tests.php`，涵蓋雙層關鍵字、候選挑選、降級、閱讀模式、對話與時間證據。原有測試檔保留：`php tests/reading-test.php` 與 `php tests/conversation-test.php`，不需資料庫、API Key 或網路，透過 mocked transport 測試檢索、格式、資源預算與追問決策。測試只使用合成資料。
 
 ## alpha.8 安全與容錯更新 / Security & robustness patch
 
@@ -345,7 +380,7 @@ SetEnv PURERAG_DEMO_ALLOWED_URLS "https://api.openai.com/v1"
 
 ## 開發狀態 / Development status
 
-Alpha 開發版本，公開 API 可能調整。本次 SDK 主版以 PHP 8.5 為開發目標；實際本機檢查環境為 PHP 8.4.24，核心語法及 55 項模擬 API 斷言通過（13 項閱讀測試、42 項對話與安全容錯測試）。時間感知機制已有 PHP 7.2 相容分支版本的實際公告查詢回報：519 份命中縮減為 5 份候選；此為單一測試案例，非通用效能保證。PHP 8.5 實機、SQLite 及真實 LLM 網路整合仍待獨立驗證。現有 Web Demo 與 legacy app 未於本次更新中重構。
+Alpha 開發版本，公開 API 可能調整。alpha.9 已通過 PHP 語法檢查與 42 項新增模擬測試；尚未驗證真實 LLM、PHP 8.5 或外部 Wiki 插件整合。以下為先前版本驗證紀錄。本次 SDK 主版以 PHP 8.5 為開發目標；實際本機檢查環境為 PHP 8.4.24，核心語法及 55 項模擬 API 斷言通過（13 項閱讀測試、42 項對話與安全容錯測試）。時間感知機制已有 PHP 7.2 相容分支版本的實際公告查詢回報：519 份命中縮減為 5 份候選；此為單一測試案例，非通用效能保證。PHP 8.5 實機、SQLite 及真實 LLM 網路整合仍待獨立驗證。現有 Web Demo 與 legacy app 未於本次更新中重構。
 
 歡迎回報問題、提供檢索案例與改進建議：[GitHub Issues](https://github.com/ddmmbb-2/Pure-PHP-RAG-Engine/issues)。
 
