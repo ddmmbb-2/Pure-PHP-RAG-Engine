@@ -1264,6 +1264,7 @@ final class PureRAG
                     $stats['evidence_chars'] += self::length($parsed['text']);
                     $unit = ['id'=>$doc['id'],'title'=>$doc['title'],'content'=>$parsed['text'],'type'=>'ai_evidence',
                         'original_range'=>[$part['start'],$part['end']],'final_score'=>$row['final_score'] ?? null];
+                    if (isset($options['_adaptive_capacity'])) $unit['source_group']=$doc['source_group'];
                     if ($cfg['preserve_temporal_evidence']) {
                         $unit['document_created_at'] = $doc['created_at'];
                         $unit['temporal_context'] = $parsed['temporal_context'];
@@ -1445,7 +1446,7 @@ final class PureRAG
             if (trim($doc['content'])==='') { $omitted[]=['id'=>$doc['id'],'reason'=>'empty_document']; continue; }
             $len=self::length($doc['content']);
             $groups[$i]=[['id'=>$doc['id'],'title'=>$doc['title'],'content'=>$doc['content'],'type'=>'raw_full','original_range'=>[1,$len],
-                'document_created_at'=>$doc['created_at'],'final_score'=>$row['final_score'] ?? null]];
+                'document_created_at'=>$doc['created_at'],'source_group'=>$doc['source_group'],'final_score'=>$row['final_score'] ?? null]];
             $order[$i]=$len;
         }
         $build=function() use (&$groups,&$stats,&$decisions,&$omitted): array {
@@ -1571,11 +1572,21 @@ final class PureRAG
             // A successful standalone rewrite replaces repeated history in each evidence call.
             if ($plan['standalone_query'] !== $query && !$plan['fallback']) $readOptions['history'] = [];
             $selection = null;
+            $rankedIds = $cfg['reading_mode']==='adaptive' ? array_fill_keys(array_map('strval',array_column($result['documents'],'id')),true) : [];
             $candidateOmissions = isset($result['matched_count']) ? max(0,$result['matched_count']-count($result['documents'])) : 0;
             if (in_array($cfg['reading_mode'],['deep','adaptive'],true)) {
                 $screened = $cfg['reading_mode']==='adaptive' ? $this->adaptiveSelect($query,$plan['standalone_query'],$result,$readOptions)
                     : $this->screenCandidates($query,$plan['standalone_query'],$result['documents'],$readOptions);
                 $result['documents'] = $screened['documents']; $selection = $screened['selection'];
+                if ($cfg['reading_mode']==='adaptive') foreach ($result['documents'] as $row) {
+                    if (isset($rankedIds[(string)$row['id']])) continue;
+                    $candidateOmissions=max(0,$candidateOmissions-1);
+                    if (isset($result['date_priority'])) {
+                        $key=!empty($row['in_preferred_date_range']) ? 'in_range_selected' : 'outside_selected';
+                        ++$result['date_priority'][$key];
+                        $result['date_priority']['omitted_candidates']=max(0,$result['date_priority']['omitted_candidates']-1);
+                    }
+                }
             }
             if ($cfg['reading_mode']==='adaptive' && $capacity!==null) {
                 $ctx=$this->adaptiveRead($query,$plan,$result['documents'],$options,$readOptions,$limit,$capacity);
