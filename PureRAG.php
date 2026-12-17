@@ -1,6 +1,6 @@
 <?php
 /**
- * PureRAG — single-file PHP RAG library, v0.1.0-alpha.12-math.3 (mathematical adaptive policy)
+ * PureRAG — single-file PHP RAG library, v0.1.0-alpha.12-math.4 (mathematical adaptive policy)
  * PHP 8.5 target; PDO_SQLite for SQLite; cURL for built-in HTTP transport.
  * mbstring recommended (Unicode fallback included).
  * No session, HTML output, request handling, Composer or global settings.
@@ -226,7 +226,7 @@ declare(strict_types=1);
 
 final class PureRAG
 {
-    public const VERSION = '0.1.0-alpha.12-math.3';
+    public const VERSION = '0.1.0-alpha.12-math.4';
     private array $config;
     private ?PDO $db = null;
     private bool $initialized = false;
@@ -260,7 +260,7 @@ final class PureRAG
             'constellation_enabled' => true, 'constellation_full_corpus' => false,
             'constellation_seed_limit' => 5, 'constellation_neighbors' => 12,
             'constellation_depth' => 2, 'constellation_min_weight' => 0.18,
-            'constellation_ratio' => 0.4, 'constellation_pool_limit' => 4000,
+            'constellation_ratio' => 0.4, 'constellation_pool_limit' => 4000, 'fuzzy_weight' => 0.0,
             'adaptive_select_all_below' => 10, 'adaptive_min_per_source' => 3,
         ];
         $this->config = array_replace($defaults, $config);
@@ -276,6 +276,7 @@ final class PureRAG
         foreach (['constellation_min_weight'=>1.0,'constellation_ratio'=>0.5] as $key=>$upper) {
             if (!is_numeric($this->config[$key]) || !is_finite((float)$this->config[$key]) || $this->config[$key]<=0 || $this->config[$key]>$upper) throw new InvalidArgumentException('Invalid '.$key);
         }
+        if (!is_numeric($this->config['fuzzy_weight']) || !is_finite((float)$this->config['fuzzy_weight']) || $this->config['fuzzy_weight']<0 || $this->config['fuzzy_weight']>1) throw new InvalidArgumentException('Invalid fuzzy_weight');
         $secret = $this->config['context_secret'];
         if ($secret !== null && (!is_string($secret) || strlen($secret) < 32)) throw new InvalidArgumentException('context_secret must be null or a server-owned secret of at least 32 bytes.');
         if (!is_bool($this->config['strip_answer_thinking'])) throw new InvalidArgumentException('strip_answer_thinking must be boolean.');
@@ -907,6 +908,47 @@ final class PureRAG
         return $out;
     }
 
+    /** Optional bounded Han bigram index; only spelling hints, never semantic equivalence. */
+    private static function fuzzyIndex(array $features, array $pool): ?callable
+    {
+        $terms=[]; $grams=[]; $postings=[]; $labels=[]; $entries=0; $n=count($pool);
+        foreach ($features as $id=>$tags) {
+            $title=trim($pool[$id]['title']);
+            foreach ($tags+[$title=>true] as $tag=>$unused) {
+                if (!preg_match('/\A\p{Han}{4,32}\z/u',(string)$tag)) continue;
+                if (++$entries>50000) return null;
+                $labels[$id][$tag]=true; $terms[$tag][$id]=true;
+                if (isset($grams[$tag])) continue;
+                $chars=preg_split('//u',$tag,-1,PREG_SPLIT_NO_EMPTY);
+                for ($i=1;$i<count($chars);++$i) $grams[$tag][$chars[$i-1].$chars[$i]]=true;
+                foreach ($grams[$tag] as $g=>$unused) { if (++$entries>50000) return null; $postings[$g][$tag]=true; }
+            }
+        }
+        // Suppress ubiquitous grams in larger pools. Count document hits conservatively.
+        foreach ($postings as $g=>$tags) if (count($tags)>128 || ($n>=20 && array_sum(array_map(static fn($t)=>count($terms[$t]),array_keys($tags)))>$n*0.35)) unset($postings[$g]);
+        return static function($id) use ($labels,$terms,$grams,$postings): array {
+            $out=[]; $work=0;
+            foreach ($labels[$id]??[] as $tag=>$unused) {
+                $hits=[];
+                foreach ($grams[$tag] as $g=>$unused) foreach ($postings[$g]??[] as $other=>$flag) {
+                    if (++$work>10000) return []; // fail closed for fuzzy only
+                    if ($other!==$tag) $hits[$other]=($hits[$other]??0)+1;
+                }
+                foreach ($hits as $other=>$count) {
+                    if ($count<2) continue;
+                    $common=count(array_intersect_key($grams[$tag],$grams[$other]));
+                    $j=$common/(count($grams[$tag])+count($grams[$other])-$common);
+                    if ($j<0.6) continue;
+                    foreach ($terms[$other] as $target=>$flag) {
+                        if (++$work>10000) return [];
+                        if ((string)$target!==(string)$id) $out[$target]=max($out[$target]??0.0,$j);
+                    }
+                }
+            }
+            return $out;
+        };
+    }
+
     private function constellation(array $rows, array $pool, int $max, ?array $range, bool $overflow, ?array $primary = null, array $policy = []): array
     {
         $started = microtime(true);
@@ -959,7 +1001,10 @@ final class PureRAG
         }
         $minWeight=$this->config['constellation_min_weight'];
         $degree=$this->config['constellation_neighbors'];
-        $neighbors = function($id) use (&$features,&$postings,&$idf,&$mass,$minWeight,$degree) {
+        $fw=(float)$this->config['fuzzy_weight'];
+        $fuzzy=$fw>0?self::fuzzyIndex($features,$pool):null;
+        if ($fw>0) $diagnostics+=['fuzzy_weight'=>$fw,'fuzzy_index_ready'=>$fuzzy!==null];
+        $neighbors = function($id) use (&$features,&$postings,&$idf,&$mass,$minWeight,$degree,$fuzzy,$fw,$seeds,$policy) {
             $shared=[]; $counts=[];
             foreach ($features[$id] ?? [] as $tag=>$unused) {
                 if (!isset($postings[$tag])) continue;
@@ -978,6 +1023,16 @@ final class PureRAG
                 if ($counts[$other]===1) $w*=0.75;
                 if ($w >= $minWeight) $links[]=['id'=>(string)$other,'weight'=>$w,'shared_tags'=>$counts[$other]];
             }
+            if ($fuzzy!==null && isset($seeds[$id])) {
+                $byId=array_column($links,null,'id');
+                foreach ($fuzzy($id) as $other=>$j) {
+                    if (isset($policy['excluded_seed_ids'][$other])) continue;
+                    $w=$fw*$j; $exact=$byId[$other]['weight']??0.0;
+                    if ($w<$minWeight || $w<=$exact) continue;
+                    $byId[$other]=['id'=>(string)$other,'weight'=>$w,'shared_tags'=>$byId[$other]['shared_tags']??0,'fuzzy_similarity'=>$j,'exact_weight'=>$exact];
+                }
+                $links=array_values($byId);
+            }
             usort($links,static function($a,$b){return ($b['weight']<=>$a['weight'])?:strcmp($a['id'],$b['id']);});
             return array_slice($links,0,$degree);
         };
@@ -992,7 +1047,7 @@ final class PureRAG
             $a=(string)$from; $b=(string)$link['id'];
             if (strcmp($a,$b)>0) { $tmp=$a;$a=$b;$b=$tmp; }
             $key=self::json([$a,$b]);
-            $edges[$key]=['source'=>$a,'target'=>$b,'weight'=>round($link['weight'],4),'shared_tags'=>$link['shared_tags']];
+            $edges[$key]=['source'=>$a,'target'=>$b,'weight'=>round($link['weight'],4),'shared_tags'=>$link['shared_tags']]+array_intersect_key($link,['fuzzy_similarity'=>true]);
         };
         foreach ($seeds as $id=>$seed) {
             $r=max(0.0,min(1.0,$seed['base_score']/$maxBase));
@@ -1008,7 +1063,7 @@ final class PureRAG
                 foreach ($neighborCache[$target] as $next) {
                     $end=$next['id'];
                     if (isset($protectedSeeds[$end]) || (string)$end===(string)$id) continue;
-                    $value=$strength*$link['weight']*$next['weight']*0.5;
+                    $value=$strength*($link['exact_weight']??$link['weight'])*($next['exact_weight']??$next['weight'])*0.5; // fuzzy contribution is one-hop only
                     if ($value < 0.05) continue;
                     $recordEdge($target,$next);
                     // Count independent seed support, not multiple paths from the same seed.
@@ -1804,7 +1859,7 @@ final class PureRAG
             $options['max_results'] ?? $this->config['max_results'], $options['outside_date_limit'] ?? null,
             $options['list_max_results'] ?? $this->config['list_max_results'], $this->config['weights'], $this->config['time_bonus'], $this->config['time_half_life_days'],
             $this->expansionOptions($options), $this->selectionOptions($options),
-            array_intersect_key($this->config,array_flip(['adaptive_context_tokens','adaptive_answer_tokens','adaptive_safety_tokens','adaptive_select_all_below','adaptive_min_per_source','focused_keywords','lookup_keyword_limit','complex_keyword_limit','constellation_enabled','constellation_full_corpus','constellation_seed_limit','constellation_neighbors','constellation_depth','constellation_min_weight','constellation_ratio','constellation_pool_limit']))]));
+            array_intersect_key($this->config,array_flip(['adaptive_context_tokens','adaptive_answer_tokens','adaptive_safety_tokens','adaptive_select_all_below','adaptive_min_per_source','focused_keywords','lookup_keyword_limit','complex_keyword_limit','constellation_enabled','constellation_full_corpus','constellation_seed_limit','constellation_neighbors','constellation_depth','constellation_min_weight','constellation_ratio','constellation_pool_limit','fuzzy_weight']))]));
     }
 
     /** Authenticate the full saved payload, not just its scope. */
