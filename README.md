@@ -1,5 +1,16 @@
 # Pure PHP RAG Engine
 
+> **實驗分支 / Experimental branch — Math Policy + Web Demo alpha.5**
+>
+> 此分支保留 Alpha.11 核心與原有預設行為，新增 opt-in `mathematical_policy`。尚未進行完整縮碼重構，先驗證決策品質。
+>
+> **快速建立測試語料：** 將本分支的 `PureRAG.php` 與 `demo.php` 放在同一目錄，執行 `php -S 127.0.0.1:8000`，開啟 `http://127.0.0.1:8000/demo.php`。使用批次匯入區選擇或拖曳 UTF-8 文字檔（TXT、MD、Wiki、CSV、TSV、JSON、LOG、HTML、XML），每檔一篇、單檔 5 MiB、每批 500 檔，仍受 PHP POST 與伺服器限制。AI 模式自動補齊 Metadata；可使用檔名作標題省一次呼叫，或取消 AI 離線匯入。逐檔寫入，顯示成功及失敗，停止不回滾已完成文件。API 錯誤時停止且不自動重試，避免重複資料；請先核對知識庫。
+>
+> **A/B 測試：** 進階參數選擇 Adaptive（原策略）或 Adaptive Math（數學壓縮排序），同一資料庫、同一模型及問題，切換前清除對話。Math 使用既有問題類型映射廣度、公式化選文配額及估計壓縮收益，核心文件仍最後壓縮；真正容量仍由 llama.cpp tokenizer 驗證。原生端點不支援時回退 Deep。直接使用 SDK 時設定 `reading_mode => 'adaptive', mathematical_policy => true`；預設 false。此版本不改 DB schema、不增加 LLM 呼叫來估算分數，尚未導入學習權重或完整統一狀態機。
+>
+> 本分支沿用 PHP 8.5 目標，不適用於 PHP 7.0/7.2 DokuWiki 版本。
+
+
 **讓小型語言模型也能有效利用自己的知識庫。**
 
 單檔 PHP RAG 函式庫，採用 LLM 輔助文件索引、關鍵字擴展、文件語意挑選與全文證據萃取。不需要 Embedding 模型、向量資料庫或 Composer，適合地端 AI、企業內部知識庫及既有 PHP 系統。

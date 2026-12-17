@@ -252,7 +252,7 @@ final class PureRAG
             'context_secret' => null, 'strip_answer_thinking' => true,
             'preserve_temporal_evidence' => false,
             'adaptive_context_tokens' => 0, 'adaptive_answer_tokens' => 2048, 'adaptive_safety_tokens' => 512,
-            'adaptive_pipeline' => true, 'focused_keywords' => true,
+            'adaptive_pipeline' => true, 'focused_keywords' => true, 'mathematical_policy' => false,
             'lookup_keyword_limit' => 3, 'complex_keyword_limit' => 6,
             'constellation_enabled' => true, 'constellation_full_corpus' => false,
             'constellation_seed_limit' => 5, 'constellation_neighbors' => 12,
@@ -262,7 +262,7 @@ final class PureRAG
         ];
         $this->config = array_replace($defaults, $config);
         if (!$this->config['adaptive_pipeline'] && !array_key_exists('adaptive_answer_tokens',$config)) $this->config['adaptive_answer_tokens']=4096;
-        foreach (['adaptive_pipeline','focused_keywords','constellation_enabled','constellation_full_corpus'] as $key) {
+        foreach (['adaptive_pipeline','focused_keywords','constellation_enabled','constellation_full_corpus','mathematical_policy'] as $key) {
             if (!is_bool($this->config[$key])) throw new InvalidArgumentException('Invalid '.$key);
         }
         foreach (['lookup_keyword_limit'=>[1,12],'complex_keyword_limit'=>[1,24],
@@ -817,6 +817,13 @@ final class PureRAG
     {
         $broad=in_array($kind,['list','compare','analysis','summary'],true);
         $profile=$specific?'specific':($broad?'broad':'normal');
+        if ($this->config['mathematical_policy']) {
+            $b=$specific?0.0:($broad?1.0:0.5);
+            return ['auto_select_limit'=>$specific?3:9,'fallback_limit'=>(int)round(3*pow(4,$b)),
+                'none_limit'=>(int)round(3*$b),'graph_limit'=>(int)round(2*pow(4,$b)),
+                'graph_min_weight'=>max(0.18,0.30-0.24*$b),'profile'=>$profile,'kind'=>$kind,
+                'answer_target'=>$broad?4096:($kind==='lookup'?2048:3072),'breadth'=>$b];
+        }
         $rules=[
             'specific'=>['auto_select_limit'=>3,'fallback_limit'=>3,'none_limit'=>0,'graph_limit'=>2,'graph_min_weight'=>0.30],
             'normal'=>['auto_select_limit'=>9,'fallback_limit'=>6,'none_limit'=>2,'graph_limit'=>4,'graph_min_weight'=>0.18],
@@ -1824,7 +1831,7 @@ final class PureRAG
             $options['max_results'] ?? $this->config['max_results'], $options['outside_date_limit'] ?? null,
             $options['list_max_results'] ?? $this->config['list_max_results'], $this->config['weights'], $this->config['time_bonus'],
             $this->expansionOptions($options), $this->selectionOptions($options),
-            array_intersect_key($this->config,array_flip(['adaptive_context_tokens','adaptive_answer_tokens','adaptive_safety_tokens','adaptive_select_all_below','adaptive_min_per_source','adaptive_pipeline','focused_keywords','lookup_keyword_limit','complex_keyword_limit','constellation_enabled','constellation_full_corpus','constellation_seed_limit','constellation_neighbors','constellation_depth','constellation_min_weight','constellation_ratio','constellation_pool_limit']))]));
+            array_intersect_key($this->config,array_flip(['adaptive_context_tokens','adaptive_answer_tokens','adaptive_safety_tokens','adaptive_select_all_below','adaptive_min_per_source','adaptive_pipeline','mathematical_policy','focused_keywords','lookup_keyword_limit','complex_keyword_limit','constellation_enabled','constellation_full_corpus','constellation_seed_limit','constellation_neighbors','constellation_depth','constellation_min_weight','constellation_ratio','constellation_pool_limit']))]));
     }
 
     /** Authenticate the full saved payload, not just its scope. */
@@ -1944,11 +1951,25 @@ final class PureRAG
             $priority=$options['_reading_priorities']??[]; $tiers=['core'=>0,'direct'=>1,'fallback'=>2,'graph'=>3,'supplement'=>4];
             $importance=[];
             foreach ($order as $i=>$len) $importance[$i]=$tiers[$priority[(string)$documents[$i]['id']]['priority']??($i===0?'core':'direct')]??1;
+            if ($this->config['mathematical_policy']) {
+                $utility=[]; $gain=[]; $peak=1.0;
+                foreach ($order as $i=>$len) $peak=max($peak,(float)($documents[$i]['base_score']??0));
+                foreach ($order as $i=>$len) {
+                    $row=$documents[$i]; $k=max(0.0,min(1.0,(float)($row['base_score']??0)/$peak));
+                    $g=max(0.0,min(1.0,(float)($row['constellation_score']??0)));
+                    $utility[$i]=0.10+0.70*(1-$importance[$i]/4)+0.15*$k+0.05*$g;
+                    $gain[$i]=max(0,0.70*$len-120)/(100+400*$utility[$i]+0.05*$len);
+                }
+                uksort($order,static fn($a,$b)=>(($importance[$a]===0)<=>($importance[$b]===0))?:($gain[$b]<=>$gain[$a])?:($b<=>$a));
+                usort($dropOrder,static fn($a,$b)=>($utility[$a]<=>$utility[$b])?:($b<=>$a));
+                $this->event('mathematical_policy',['utility'=>$utility,'compression_gain'=>$gain]);
+            } else {
             uksort($order,static fn($a,$b)=>($importance[$b]<=>$importance[$a])?:($order[$b]<=>$order[$a])?:($b<=>$a));
             usort($dropOrder,static fn($a,$b)=>(($importance[$b]??1)<=>($importance[$a]??1))?:($b<=>$a));
             $efficient=[]; $deferred=[];
             foreach ($order as $i=>$len) { if ($importance[$i]>=3 && $len<240) $deferred[$i]=$len; else $efficient[$i]=$len; }
             $order=$efficient+$deferred;
+            }
         }
         foreach ($order as $i=>$len) {
             if ($tokens<=$budget) break;
