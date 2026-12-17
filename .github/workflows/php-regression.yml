@@ -1,0 +1,29 @@
+name: PHP SDK regression
+on:
+  push:
+    branches: [adaptive-policy-alpha11, main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        php: ['8.4', '8.5']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php }}
+          extensions: pdo_sqlite, mbstring, curl
+          coverage: none
+      - name: PHP syntax and regression tests
+        run: |
+          php -l PureRAG.php
+          php PureRAG-alpha9-tests.php
+          php PureRAG-alpha10-tests.php
+          php PureRAG-alpha11-tests.php
+          php tests/conversation-test.php
+          php tests/reading-test.php
+          php tests/temporal-test.php
