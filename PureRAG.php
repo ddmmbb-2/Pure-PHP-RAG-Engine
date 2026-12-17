@@ -1,6 +1,6 @@
 <?php
 /**
- * PureRAG — single-file PHP RAG library, v0.1.0-alpha.12-math.2 (mathematical adaptive policy)
+ * PureRAG — single-file PHP RAG library, v0.1.0-alpha.12-math.3 (mathematical adaptive policy)
  * PHP 8.5 target; PDO_SQLite for SQLite; cURL for built-in HTTP transport.
  * mbstring recommended (Unicode fallback included).
  * No session, HTML output, request handling, Composer or global settings.
@@ -24,7 +24,9 @@
  *   If native capacity/tokenizer is unavailable, fall back to legacy deep reading
  *   and expose adaptive_stats.fallback. This fallback is character-budgeted.
  *   Small sets bypass selection; specific lookups use at most 3 direct hits.
- *   Post-selection bounded shared-tag constellation expands confirmed documents.
+ *   Post-selection graph uses squared lexical strength; actual semantic KEEP has a 0.75 floor.
+ *   Marginal value discounts identical passages only within the same source/date;
+ *   estimated density guides budget pressure, never deletes evidence just because of similarity.
  *   Source floors respect named entities; providers can opt into full corpus via
  *   constellation_full_corpus=true (provider([]) must return authorized documents).
  *   Provider/documents may supply a trusted optional source_group (default 'default');
@@ -224,7 +226,7 @@ declare(strict_types=1);
 
 final class PureRAG
 {
-    public const VERSION = '0.1.0-alpha.12-math.2';
+    public const VERSION = '0.1.0-alpha.12-math.3';
     private array $config;
     private ?PDO $db = null;
     private bool $initialized = false;
@@ -908,7 +910,7 @@ final class PureRAG
     private function constellation(array $rows, array $pool, int $max, ?array $range, bool $overflow, ?array $primary = null, array $policy = []): array
     {
         $started = microtime(true);
-        $diagnostics = ['enabled'=>true,'mode'=>'weighted_tags','pool_count'=>count($pool),'lexical_count'=>count($rows),
+        $diagnostics = ['enabled'=>true,'mode'=>'gravity_weighted_tags','pool_count'=>count($pool),'lexical_count'=>count($rows),
             'seed_count'=>0,'related_count'=>0,'added_count'=>0,'selected_related'=>0,'reason'=>null,'nodes'=>[],'edges'=>[]];
         $finish = function($reason) use (&$diagnostics,$started) {
             $diagnostics['reason']=$reason;
@@ -928,7 +930,7 @@ final class PureRAG
         foreach ($rows as $row) {
             if (!empty($policy['specific']) && $primaryIds) break;
             if (count($seeds)>=$seedLimit) break;
-            if ($row['base_score'] <= 0 || isset($seeds[(string)$row['id']])) continue;
+            if ($row['base_score'] <= 0 || isset($seeds[(string)$row['id']]) || isset($policy['excluded_seed_ids'][(string)$row['id']])) continue;
             $seeds[(string)$row['id']]=$row;
         }
         if ($primary!==null) {
@@ -983,7 +985,8 @@ final class PureRAG
         $excludedPromotions=$protectedSeeds;
         if ($primary!==null) $excludedPromotions+=self::documentIds($primary);
         if (isset($policy['selected_ids'])) $excludedPromotions+=$policy['selected_ids'];
-        $maxBase=max(1,max(array_column($seeds,'base_score')));
+        $maxBase=max(array_merge([1.0],array_column($rows,'base_score'),array_column($seeds,'base_score')));
+        $diagnostics['seed_strengths']=[];
         $paths=[]; $edges=[]; $neighborCache=[];
         $recordEdge=function($from,$link) use (&$edges) {
             $a=(string)$from; $b=(string)$link['id'];
@@ -992,7 +995,10 @@ final class PureRAG
             $edges[$key]=['source'=>$a,'target'=>$b,'weight'=>round($link['weight'],4),'shared_tags'=>$link['shared_tags']];
         };
         foreach ($seeds as $id=>$seed) {
-            $strength=$primaryIds ? (isset($primaryIds[$id]) ? 1.0 : 0.2*$seed['base_score']/$maxBase) : $seed['base_score']/$maxBase;
+            $r=max(0.0,min(1.0,$seed['base_score']/$maxBase));
+            $semantic=isset($policy['semantic_ids'][(string)$id]);
+            $strength=max($r*$r,$semantic?0.75:0.0);
+            $diagnostics['seed_strengths'][]=['id'=>(string)$id,'relevance'=>$r,'semantic_keep'=>$semantic,'strength'=>$strength];
             if (!isset($neighborCache[$id])) $neighborCache[$id]=$neighbors($id);
             foreach ($neighborCache[$id] as $link) {
                 $target=$link['id']; $recordEdge($id,$link);
@@ -1483,7 +1489,9 @@ final class PureRAG
             if (!$confirmed || $none || $quota===0) $graph['reason']='no_confirmed_seeds_or_quota';
             else {
                 [$expanded,$graph]=$this->constellation($result['_graph_rows'],$result['_graph_pool'],$max,$range,$result['_graph_overflow'],$confirmed,
-                    ['specific'=>$policy['specific'],'anchors'=>$anchors,'graph_min_weight'=>$policy['graph_min_weight'],'selected_ids'=>$seen]);
+                    ['specific'=>$policy['specific'],'anchors'=>$anchors,'graph_min_weight'=>$policy['graph_min_weight'],'selected_ids'=>$seen,
+                     'semantic_ids'=>$mode==='semantic'?array_diff_key(self::documentIds($confirmed),$protected,$fallback):[],
+                     'excluded_seed_ids'=>array_fill_keys(array_map('strval',$stats['excluded_ids']),true)]);
                 $graph['stage']='post_selection';
                 foreach ($expanded as $row) {
                     if (count($graphIds)>=$quota) break;
@@ -1886,6 +1894,40 @@ final class PureRAG
         return $this->promptTokens($this->answerMessages($query,$options,$ctx));
     }
 
+    /** Conservative marginal value proxy; identical passages, not shared tags or inferred facts. */
+    private static function informationGain(array $documents, array $utility, array $lengths, array $importance): array
+    {
+        $indices=array_keys($utility);
+        usort($indices,static fn($a,$b)=>(($importance[$b]===0)<=>($importance[$a]===0))?:($utility[$b]<=>$utility[$a])?:($a<=>$b));
+        $seen=[]; $full=[]; $passageCount=0; $out=[];
+        foreach ($indices as $i) {
+            $d=$documents[$i]; $content=(string)$d['content']; $date=(string)($d['created_at']??'');
+            $coverage=0.0; $exact=false;
+            // Unknown dates, different timestamps or different source groups cannot share redundancy credit.
+            if (self::dateOnly($date)!==null) {
+                $scope=hash('sha256',self::json([$d['source_group']??'default',$date]));
+                $key=hash('sha256',self::json([$scope,(string)($d['title']??''),hash('sha256',$content)]));
+                $exact=isset($full[$key]); $full[$key]=true;
+                $covered=0; $parts=[];
+                foreach (preg_split('/\R/u',$content,257) ?: [] as $line) {
+                    $line=trim($line); $bytes=strlen($line);
+                    if ($bytes<40) continue;
+                    $h=hash('sha256',$scope."\0".$line);
+                    if (isset($parts[$h])) continue;
+                    $parts[$h]=true;
+                    if (isset($seen[$h])) $covered+=$bytes;
+                }
+                // Partial overlap may be boilerplate; cap its influence. Do not infer equal event states.
+                $coverage=$exact?1.0:min(0.5,$covered/max(1,strlen($content)));
+                foreach ($parts as $h=>$unused) if (!isset($seen[$h]) && $passageCount<20000) { $seen[$h]=true; ++$passageCount; }
+            }
+            $marginal=$utility[$i]*(1-0.75*$coverage);
+            $out[$i]=['coverage'=>$coverage,'exact_duplicate'=>$exact,'information_gain'=>$marginal,
+                'information_density'=>$marginal/sqrt(max(1,$lengths[$i]))];
+        }
+        return $out;
+    }
+
     private function adaptiveRead(string $query, array $plan, array $documents, array $options, array $readOptions, int $limit, int $capacity): array
     {
         $cfg=$this->readingOptions($readOptions);
@@ -1921,12 +1963,17 @@ final class PureRAG
             $k=($row['base_score']??0)>0?max(0.0,min(1.0,(float)($row['final_score']??$row['base_score'])/$peak)):0.0;
             $g=max(0.0,min(1.0,(float)($row['constellation_score']??0)));
             $utility[$i]=0.10+0.65*max($k,$g)+0.25*(1-$importance[$i]/4);
-            $gain[$i]=max(0,0.70*$len-120)/(100+400*$utility[$i]+0.05*$len);
-            $diagnostics[]=['id'=>$id,'relevance'=>$k,'graph'=>$g,'utility'=>$utility[$i],'compression_gain'=>$gain[$i]];
+            $diagnostics[$i]=['id'=>$id,'relevance'=>$k,'graph'=>$g,'utility'=>$utility[$i]];
+        }
+        $marginal=self::informationGain($documents,$utility,$order,$importance);
+        foreach ($order as $i=>$len) {
+            $gain[$i]=max(0,0.70*$len-120)/(100+400*$marginal[$i]['information_gain']+0.05*$len);
+            $diagnostics[$i]+=$marginal[$i]+['compression_gain'=>$gain[$i]];
         }
         uksort($order,static fn($a,$b)=>(($importance[$a]===0)<=>($importance[$b]===0))?:($gain[$b]<=>$gain[$a])?:($b<=>$a));
-        usort($dropOrder,static fn($a,$b)=>(($importance[$a]===0)<=>($importance[$b]===0))?:($utility[$a]<=>$utility[$b])?:($b<=>$a));
-        $this->event('mathematical_policy',['documents'=>$diagnostics,'utility'=>$utility,'compression_gain'=>$gain]);
+        usort($dropOrder,static fn($a,$b)=>(($importance[$a]===0)<=>($importance[$b]===0))?:($marginal[$a]['information_density']<=>$marginal[$b]['information_density'])?:($b<=>$a));
+        $this->event('mathematical_policy',['documents'=>array_values($diagnostics),'utility'=>$utility,'compression_gain'=>$gain,
+            'drop_order'=>array_map(static fn($i)=>(string)$documents[$i]['id'],$dropOrder)]);
         foreach ($order as $i=>$len) {
             if ($tokens<=$budget) break;
             if ($cfg['max_reading_documents']!==null && $attempted >= $cfg['max_reading_documents']) break;
