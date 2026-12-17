@@ -1,12 +1,16 @@
 # Pure PHP RAG Engine
 
-> **數學引擎實驗分支 / Math Engine alpha.12-math.2 · Web Demo alpha.6**
+> **數學引擎實驗分支 / Math Engine alpha.12-math.3 · Web Demo alpha.7**
 >
 > 此分支已移除 Alpha.10/11 的舊 adaptive 決策路徑，Adaptive 僅使用數學策略。原 main 分支保持不變；Quick、Deep、All、API 與 SQLite 結構仍保留。SDK 預設 Deep 以維持整合相容性，Demo 預設 Adaptive。舊 `adaptive_pipeline`、`mathematical_policy` 設定不再切換策略。
 >
 > **時間加權：** final_score = base_score × (1 + time_bonus / 100 × 2^(-age_days / time_half_life_days))。預設最大加權 10%、半衰期 30 天；age_days 相對於最新有日期的詞彙命中文件，未知日期不加分。明確指定日期範圍仍獨立優先，不把匯入日期視為事件日期。適用全部排序模式。
 >
 > **資訊價值：** 正規化相關性與星圖分數取最大值，佔 65%；文件優先級佔 25%，基礎 10%。少量候選若原始相關分數不到最高分的 15%，仍保留但標記 weak_lexical_ids，不作主要星圖種子。壓縮收益以估計字元節省與資訊損失衡量，核心文件最後壓縮及排除；實際 Prompt 仍由 tokenizer 驗證。上述係數為實驗預設，未經大規模校準。
+>
+> **Math.3 — 星圖重力與邊際資訊增益：** 詞彙相關性 R 以原始 base_score 除以最高正分正規化，星圖種子強度 R²；實際 LLM KEEP（非保護保留、非失敗回退）享有 0.75 下限。語意排除文件不作種子。既有圖譜連結、路徑衰減、容量與權限保障保留。Trace 新增 seed_strengths。
+>
+> 資訊增益估計 ΔI = U × (1 − 0.75 × C)，資訊密度 = ΔI / sqrt(文件字元數)。C 以相同來源組與完全相同有效發文時間內的原文逐行重疊位元組估算；部分重疊上限 0.5，只有相同標題及完整正文才算 1。不同日期、未知日期、不同來源不折減；不以標籤相似度推斷重複或事件等價。依增益調整萃取收益與容量不足時的排除順序，核心文件最後處理。容量足夠仍保留全文，不會因公式直接刪除低相關文件。未新增 LLM 呼叫。Trace 新增 coverage、exact_duplicate、information_gain、information_density、drop_order；Demo 提供可展開診斷。
 >
 > **快速測試：** 將此分支 `PureRAG.php`、`demo.php` 放同一目錄，執行 `php -S 127.0.0.1:8000`，開啟 `http://127.0.0.1:8000/demo.php`。可拖曳批次匯入 UTF-8 TXT、MD、Wiki、CSV、TSV、JSON、LOG、HTML、XML，每檔一篇，單檔 5 MiB、每批 500 檔，仍受伺服器限制。AI 可補齊 Metadata；使用檔名作標題可省一次模型呼叫。API 錯誤時停止，不自動重試。
 >
