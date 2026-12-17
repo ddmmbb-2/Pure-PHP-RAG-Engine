@@ -1,15 +1,18 @@
 # Pure PHP RAG Engine
 
-> **實驗分支 / Experimental branch — Math Policy + Web Demo alpha.5**
+> **數學引擎實驗分支 / Math Engine alpha.12-math.2 · Web Demo alpha.6**
 >
-> 此分支保留 Alpha.11 核心與原有預設行為，新增 opt-in `mathematical_policy`。尚未進行完整縮碼重構，先驗證決策品質。
+> 此分支已移除 Alpha.10/11 的舊 adaptive 決策路徑，Adaptive 僅使用數學策略。原 main 分支保持不變；Quick、Deep、All、API 與 SQLite 結構仍保留。SDK 預設 Deep 以維持整合相容性，Demo 預設 Adaptive。舊 `adaptive_pipeline`、`mathematical_policy` 設定不再切換策略。
 >
-> **快速建立測試語料：** 將本分支的 `PureRAG.php` 與 `demo.php` 放在同一目錄，執行 `php -S 127.0.0.1:8000`，開啟 `http://127.0.0.1:8000/demo.php`。使用批次匯入區選擇或拖曳 UTF-8 文字檔（TXT、MD、Wiki、CSV、TSV、JSON、LOG、HTML、XML），每檔一篇、單檔 5 MiB、每批 500 檔，仍受 PHP POST 與伺服器限制。AI 模式自動補齊 Metadata；可使用檔名作標題省一次呼叫，或取消 AI 離線匯入。逐檔寫入，顯示成功及失敗，停止不回滾已完成文件。API 錯誤時停止且不自動重試，避免重複資料；請先核對知識庫。
+> **時間加權：** final_score = base_score × (1 + time_bonus / 100 × 2^(-age_days / time_half_life_days))。預設最大加權 10%、半衰期 30 天；age_days 相對於最新有日期的詞彙命中文件，未知日期不加分。明確指定日期範圍仍獨立優先，不把匯入日期視為事件日期。適用全部排序模式。
 >
-> **A/B 測試：** 進階參數選擇 Adaptive（原策略）或 Adaptive Math（數學壓縮排序），同一資料庫、同一模型及問題，切換前清除對話。Math 使用既有問題類型映射廣度、公式化選文配額及估計壓縮收益，核心文件仍最後壓縮；真正容量仍由 llama.cpp tokenizer 驗證。原生端點不支援時回退 Deep。直接使用 SDK 時設定 `reading_mode => 'adaptive', mathematical_policy => true`；預設 false。此版本不改 DB schema、不增加 LLM 呼叫來估算分數，尚未導入學習權重或完整統一狀態機。
+> **資訊價值：** 正規化相關性與星圖分數取最大值，佔 65%；文件優先級佔 25%，基礎 10%。少量候選若原始相關分數不到最高分的 15%，仍保留但標記 weak_lexical_ids，不作主要星圖種子。壓縮收益以估計字元節省與資訊損失衡量，核心文件最後壓縮及排除；實際 Prompt 仍由 tokenizer 驗證。上述係數為實驗預設，未經大規模校準。
 >
-> 本分支沿用 PHP 8.5 目標，不適用於 PHP 7.0/7.2 DokuWiki 版本。
-
+> **快速測試：** 將此分支 `PureRAG.php`、`demo.php` 放同一目錄，執行 `php -S 127.0.0.1:8000`，開啟 `http://127.0.0.1:8000/demo.php`。可拖曳批次匯入 UTF-8 TXT、MD、Wiki、CSV、TSV、JSON、LOG、HTML、XML，每檔一篇，單檔 5 MiB、每批 500 檔，仍受伺服器限制。AI 可補齊 Metadata；使用檔名作標題可省一次模型呼叫。API 錯誤時停止，不自動重試。
+>
+> Adaptive 需要 llama.cpp 原生 tokenizer API，不支援時保留 Deep 回退。直接使用 SDK：`reading_mode => 'adaptive'`。本分支仍以 PHP 8.5 為目標，不適用於舊 DokuWiki PHP。版本變更使舊簽署的對話 Context 失效，應重新檢索。
+>
+> 以下原專案說明保留 Alpha.11 的歷史設計資訊；若與本分支上述說明衝突，以本分支說明為準。
 
 **讓小型語言模型也能有效利用自己的知識庫。**
 
