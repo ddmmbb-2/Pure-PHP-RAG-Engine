@@ -6,7 +6,7 @@
 
 *An LLM-assisted, document-centric RAG engine designed for local and smaller language models. No embeddings, vector database, or Composer required.*
 
-**目前版本：** SDK v0.1.0-alpha.10 · Web Demo v0.1.0-alpha.4
+**目前版本：** SDK v0.1.0-alpha.11 · Web Demo v0.1.0-alpha.4
 
 **[線上測試 / Live Demo](https://test2.ddmmbb.org/test/rag/PureRAG-2.php)** · [下載 PureRAG.php](https://raw.githubusercontent.com/ddmmbb-2/Pure-PHP-RAG-Engine/main/PureRAG.php) · [完整專案 ZIP](https://github.com/ddmmbb-2/Pure-PHP-RAG-Engine/archive/refs/heads/main.zip)
 
@@ -31,10 +31,11 @@ flowchart TD
     D --> E
     E --> F["候選文件列表（預設最多 50 篇）"]
     F --> G["LLM 語意挑選：標題、簡介、標籤、日期"]
-    G --> H["自適應模式：少量全選、分來源補選"]
-    H --> T{"完整 Prompt 是否符合 token 預算？"}
+    G --> H["Adaptive Selection：少量全選、有限退路"]
+    H --> S["Adaptive Constellation：語意選文後關聯擴散"]
+    S --> T{"完整 Prompt 是否符合 token 預算？"}
     T -->|是| J["整合原文、萃取證據與來源引用"]
-    T -->|否| I["逐篇萃取長文，足夠即停止"]
+    T -->|否| I["依文件重要性萃取，足夠即停止"]
     I --> T
     G -->|既有 deep 模式| L["逐篇閱讀、KEEP / SKIP"]
     L --> J
@@ -68,7 +69,7 @@ PHP 比對標籤、標題、簡介及完整內文，進行加權排序，必要�
 
 ### 4. 閱讀：優先保留原文，必要時才萃取
 
-在可選的 `adaptive` 模式下，先計算完整 Prompt 的 tokens。所有入選文件能放進上下文時，不執行萃取；超出時優先萃取最長的文件，每篇處理後重新測量，符合容量就停止。單篇超出 extractor 容量才分段，萃取結果由程式合併成一個來源引用。
+在可選的 `adaptive` 模式下，先計算完整 Prompt 的 tokens。所有入選文件能放進上下文時，不執行萃取；超出時先萃取低優先級補充文件，同級才優先處理長文，每篇處理後重新測量，符合容量就停止。單篇超出 extractor 容量才分段，萃取結果由程式合併成一個來源引用。
 
 既有 `deep` 模式仍逐篇閱讀原文，超出字元閱讀上限才分批，並依序遍歷全文。
 
@@ -142,19 +143,34 @@ $rag = new PureRAG([
     'model' => 'your-model-name',
     'reading_mode' => 'adaptive',
     'adaptive_context_tokens' => 0, // 自動偵測單一 Slot；正數為容量上限
-    'adaptive_answer_tokens' => 4096, // 最低生成預留，不是最高生成限制
+    'adaptive_answer_tokens' => 2048, // 管理員最低預留；複雜題目策略目標 4096
+    'adaptive_pipeline' => true,
+    'constellation_enabled' => true,
+    'constellation_full_corpus' => false, // 自訂 provider 需明確 opt-in 才以 [] 取得全部授權文章
     'adaptive_safety_tokens' => 512,
     'adaptive_select_all_below' => 10,
     'adaptive_min_per_source' => 3,
 ]);
 ```
 
-- 少於 10 筆實際命中（1–9 筆）時直接保留合格候選；其餘由原有 LLM 語意挑選，再依來源補入高分候選。日期限制仍有效。
-- 自訂 provider 或 documents 可提供 `source_group`（例如 `internal`、`external`），每組預設至少保留三篇；不足時只補現有合格候選。未指定時視為單一來源 `default`。來源補選可超出原候選上限；設定 0 可停用對應保障。文件 ID 必須全域唯一，宿主應先完成 ACL 過濾。
+- 少量命中直接保留合格候選（精確品項至多 3 篇，一般 1–9 篇）；其餘由 LLM 語意挑選，先擴散星圖，再依來源補入合格候選。精確查詢須符合對象或確認的品項識別碼。日期限制仍有效。
+- 自訂 provider 或 documents 可提供 `source_group`（例如 `internal`、`external`），每組預設目標保留三篇；不足時只補現有合格候選，精確查詢與選文失敗時限制補入。未指定時視為單一來源 `default`。來源補選可超出原候選上限；設定 0 可停用對應保障。文件 ID 必須全域唯一，宿主應先完成 ACL 過濾。
 - 容量來自同一 API 服務的 `/props`、`/slots`，以 `/apply-template`、`/tokenize` 計算完整 Prompt。生成上限 = 單一 Slot 容量 − 實際 Prompt tokens − 安全預留。若無法取得原生容量或初始 tokenizer 資訊，回退既有字元預算的深度閱讀並標記 fallback；並非所有 OpenAI 相容服務都支援這些原生端點。
 - `adaptive_stats` 提供原始與最終 Prompt tokens、全文／萃取數、生成上限及截斷診斷；`candidate_selection` 提供少量全選與補選診斷。
 
 不需要變更 SQLite 結構或重建 Metadata。既有 Web Demo 保留原預設深度閱讀；上述參數目前透過 SDK 使用。
+
+
+### alpha.11：Adaptive Policy Pipeline
+
+- **Focused Keywords：** 僅在 adaptive 的自動關鍵字流程精簡核心詞（一般 3、複雜 6），降低通用意圖詞影響；保留原雙層關鍵字 API、手動關鍵字與非 adaptive 模式。暫不新增拼字容錯。
+- **Adaptive Selection：** 精確查詢、一般與廣泛問題採不同策略；格式錯誤時限制回退數量（3/6/12），正常語意選文不依純文字分數硬砍。
+- **Adaptive Constellation：** 使用授權文件標籤建立有限共享標籤圖，語意選文後定向擴散（2/4/8 篇上限，亦受總量與比例約束），排除所有已選 ID，專有品項需符合對象或品項碼。documents / SQLite 使用本次供應的資料；provider 預設只擴散其回傳集合，若可安全提供完整 ACL 語料，啟用 constellation_full_corpus 以 provider([]) 回傳。資料池超限（4000 篇或估計 16 MiB）停用擴散，不影響文字排名。
+- **Adaptive Reading：** 優先保留核心全文；同級以較長者優先萃取，避免對短補充文件過早呼叫 LLM。
+- **Adaptive Answering：** 依問題類型調整回答詳盡度與生成預留（2048/3072/4096 的目標，不低於管理員明確設定，受容量限制）；歷史公告不直接證明目前狀態。
+- **Diagnostics：** evidence_accounting 區分語意排除、範圍排除、容量遺漏及讀取失敗；constellation 與 document_priorities 說明擴散與閱讀優先級。原有回傳欄位保留。
+- **相容性：** PHP 8.5 為開發目標，不混入 DokuWiki PHP 7.0 的專用 hydrate、ACL 或資料源命名。原預設 deep 不變。adaptive_pipeline=false 可比較 alpha.10 策略（預設生成預留恢復 4096）；不需資料庫遷移。
+
 
 ### 給 AI Coding Agent
 
@@ -162,7 +178,7 @@ $rag = new PureRAG([
 
 直接把此檔案與現有程式交給 AI，即可依內嵌指南整合 API、資料來源、對話證據重用、日期查詢、錯誤處理及安全機制。詳細參數及方法以原始碼內嵌文件為準。
 
-alpha.10 保留既有公開方法與資料庫結構，無需重新入庫；舊版簽署的 Context 快取需重新檢索，自訂 provider 應以 OR 語意處理兩組關鍵字聯集。
+alpha.11 保留既有公開方法與資料庫結構，無需重新入庫；舊版簽署的 Context 快取需重新檢索，自訂 provider 應以 OR 語意處理兩組關鍵字聯集。
 
 ## 線上測試 / Live Demo
 
@@ -180,6 +196,6 @@ php -S 127.0.0.1:8000
 
 ## 開發狀態與授權 / Development & License
 
-目前為 Alpha 版本。alpha.9 已有 42 項模擬 transport 測試，可執行 `php PureRAG-alpha9-tests.php`；另保留 [原有測試](tests/) 及 [舊版應用程式說明](README-legacy.md)。alpha.10 新增 `php PureRAG-alpha10-tests.php`，涵蓋模擬原生 tokenizer、少量全選、跨候選上限補選、容量控制與超長文合併。模擬測試不代表真實模型的召回率或答案品質保證。
+目前為 Alpha 版本。alpha.9 已有 42 項模擬 transport 測試，可執行 `php PureRAG-alpha9-tests.php`；另保留 [原有測試](tests/) 及 [舊版應用程式說明](README-legacy.md)。alpha.10 新增 `php PureRAG-alpha10-tests.php`，涵蓋模擬原生 tokenizer、少量全選、跨候選上限補選、容量控制與超長文合併。alpha.11 新增 `php PureRAG-alpha11-tests.php` 測試自適應策略、精確查詢、圖譜擴散、閱讀順序及證據計數。模擬測試不代表真實模型的召回率或答案品質保證。
 
 本專案採用 [MIT License](LICENSE)，歡迎使用、修改與分享，也歡迎透過 [GitHub Issues](https://github.com/ddmmbb-2/Pure-PHP-RAG-Engine/issues) 提供實測案例及建議。
