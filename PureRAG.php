@@ -1960,7 +1960,7 @@ final class PureRAG
                     $utility[$i]=0.10+0.70*(1-$importance[$i]/4)+0.15*$k+0.05*$g;
                     $gain[$i]=max(0,0.70*$len-120)/(100+400*$utility[$i]+0.05*$len);
                 }
-                uksort($order,static fn($a,$b)=>($gain[$b]<=>$gain[$a])?:($b<=>$a));
+                uksort($order,static fn($a,$b)=>(($importance[$a]===0)<=>($importance[$b]===0))?:($gain[$b]<=>$gain[$a])?:($b<=>$a));
                 usort($dropOrder,static fn($a,$b)=>($utility[$a]<=>$utility[$b])?:($b<=>$a));
                 $this->event('mathematical_policy',['utility'=>$utility,'compression_gain'=>$gain]);
             } else {
