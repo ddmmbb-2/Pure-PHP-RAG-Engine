@@ -1,6 +1,6 @@
 # Pure PHP RAG Engine
 
-> **數學引擎實驗分支 / Math Engine alpha.12-math.3 · Web Demo alpha.7**
+> **數學引擎實驗分支 / Math Engine alpha.12-math.4 · Web Demo alpha.8**
 >
 > 此分支已移除 Alpha.10/11 的舊 adaptive 決策路徑，Adaptive 僅使用數學策略。原 main 分支保持不變；Quick、Deep、All、API 與 SQLite 結構仍保留。SDK 預設 Deep 以維持整合相容性，Demo 預設 Adaptive。舊 `adaptive_pipeline`、`mathematical_policy` 設定不再切換策略。
 >
@@ -11,6 +11,8 @@
 > **Math.3 — 星圖重力與邊際資訊增益：** 詞彙相關性 R 以原始 base_score 除以最高正分正規化，星圖種子強度 R²；實際 LLM KEEP（非保護保留、非失敗回退）享有 0.75 下限。語意排除文件不作種子。既有圖譜連結、路徑衰減、容量與權限保障保留。Trace 新增 seed_strengths。
 >
 > 資訊增益估計 ΔI = U × (1 − 0.75 × C)，資訊密度 = ΔI / sqrt(文件字元數)。C 以相同來源組與完全相同有效發文時間內的原文逐行重疊位元組估算；部分重疊上限 0.5，只有相同標題及完整正文才算 1。不同日期、未知日期、不同來源不折減；不以標籤相似度推斷重複或事件等價。依增益調整萃取收益與容量不足時的排除順序，核心文件最後處理。容量足夠仍保留全文，不會因公式直接刪除低相關文件。未新增 LLM 呼叫。Trace 新增 coverage、exact_duplicate、information_gain、information_density、drop_order；Demo 提供可展開診斷。
+>
+> **Math.4 — 選用模糊星圖：** `fuzzy_weight => 0.0`（預設關閉；Demo 的「模糊星圖權重（%）」設 50 即 0.5）。僅 Adaptive 已命中的種子對 4–32 個純漢字的標籤或標題進行 bigram Jaccard 比對，最低相似度 0.6 且至少兩個非過度常見的共同 bigram。星圖邊權重取精確權重與 fuzzy_weight × Jaccard 的較大值。模糊貢獻只傳播一跳，維持精確實體限制、日期、來源及既有星圖配額；不模糊匹配英數貨號，不額外呼叫 LLM。索引有 50,000 項上限，每個種子有 10,000 次比對/遍歷預算，超出時回退精確星圖。權重 0 不建立模糊索引；若初始檢索零命中則無模糊種子。文字相似不等於語意等價，建議使用正確且一致的專業名詞、產品名稱及標籤。
 >
 > **快速測試：** 將此分支 `PureRAG.php`、`demo.php` 放同一目錄，執行 `php -S 127.0.0.1:8000`，開啟 `http://127.0.0.1:8000/demo.php`。可拖曳批次匯入 UTF-8 TXT、MD、Wiki、CSV、TSV、JSON、LOG、HTML、XML，每檔一篇，單檔 5 MiB、每批 500 檔，仍受伺服器限制。AI 可補齊 Metadata；使用檔名作標題可省一次模型呼叫。API 錯誤時停止，不自動重試。
 >
