@@ -28,3 +28,6 @@ jobs:
           php tests/reading-test.php
           php tests/temporal-test.php
           php tests/auto-time-test.php
+          php -l demo.php
+          php tests/stability-test.php
+          php tests/http-test.php

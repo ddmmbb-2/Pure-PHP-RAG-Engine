@@ -1,6 +1,6 @@
 <?php
 /**
- * PureRAG — single-file PHP RAG library, v0.1.0-alpha.12-math.5 (mathematical adaptive policy)
+ * PureRAG — single-file PHP RAG library, v0.1.0-alpha.12-math.6 (mathematical adaptive policy)
  * PHP 8.5 target; PDO_SQLite for SQLite; cURL for built-in HTTP transport.
  * mbstring recommended (Unicode fallback included).
  * No session, HTML output, request handling, Composer or global settings.
@@ -146,7 +146,7 @@
  *   bypasses date ranking/cap but provides time/range to evidence and answer.
  *
  * CONFIGURATION / HOST APP RESPONSIBILITIES:
- * - Defaults: max_results=50, max_keywords=12, time_bonus=10 (maximum percent),
+ * - Defaults: max_results=50, max_keywords=12, time_bonus=10 (ordinary maximum percent; recent intent doubles it),
  *   time_half_life_days=30 (decay relative to newest dated lexical match; unknown dates get zero).
  *   max_expanded_keywords=24, expanded_keyword_weight=0.5,
  *   candidate_selection=true, candidate_selection_limit=18000 (constructor or per-call).
@@ -219,8 +219,18 @@
  *   in final context and references. temporal_context is null for NONE.
  *   Missing/malformed TIME uses existing format retry/error handling.
  *   This does not verify the model has captured every date.
- * - Built-in SQLite timestamps default to UTC; caller may supply created_at on
- *   addDocument. For local calendar filtering normalize dates at the host boundary.
+ * - New SQLite timestamps use explicit UTC offsets; legacy SQLite naive timestamps
+ *   are interpreted using sqlite_naive_timezone (UTC by default). Provider naive
+ *   timestamps use auto_time_timezone. Date-only metadata stays a calendar date.
+ * - Signed conversation state expires after context_ttl_seconds (3600); REUSE
+ *   does not extend its original issue time. Keep the key server-side.
+ * - Capacity detection caches successful results on the instance for
+ *   adaptive_capacity_ttl seconds (30); final prompt token count is fresh.
+ * - ask reports answer_truncated/error_code; check them even with retained
+ *   references. Final adaptive budget repair drops the lowest priority evidence.
+ * - Built-in cURL caps response bytes (16 MiB), exposes redacted diagnostic
+ *   categories in trace, and supports optional http_retries (default zero).
+ *   Custom transports own their network limits and retry policy.
  *
  * WHEN MODIFYING THIS LIBRARY:
  * Keep it single-file, PHP 8.5-targeted, no UI or automatic database migration
@@ -238,12 +248,17 @@ declare(strict_types=1);
 
 final class PureRAG
 {
-    public const VERSION = '0.1.0-alpha.12-math.5';
+    public const VERSION = '0.1.0-alpha.12-math.6';
     private array $config;
     private ?PDO $db = null;
     private bool $initialized = false;
     private array $trace = [];
     private bool $lastCompletionTruncated = false;
+    private ?int $capacityCache = null;
+    private float $capacityCacheUntil = 0.0;
+    private array $capacityDiagnostics = [];
+    private array $tokenCountCache = [];
+
 
     public function __construct(array $config = [])
     {
@@ -252,6 +267,7 @@ final class PureRAG
             'base_url' => 'http://127.0.0.1:11434/v1',
             'api_key' => '', 'model' => '', 'timeout' => 120,
             'connect_timeout' => 10, 'transport' => null, 'provider' => null,
+            'http_response_max_bytes' => 16*1024*1024, 'http_retries' => 0,
             'weights' => ['tag' => 15, 'title' => 10, 'summary' => 5, 'content' => 3],
             'time_bonus' => 10, 'time_half_life_days' => 30, 'context_limit' => 24000, 'history_limit' => 4000,
             'max_results' => 50, 'max_keywords' => 12, 'strict' => true, 'trace' => false,
@@ -265,8 +281,10 @@ final class PureRAG
             'evidence_max_tokens' => null, 'max_reading_calls' => null, 'deadline_ms' => null,
             'max_reading_documents' => null, 'list_max_results' => null, 'query_planner' => true,
             'context_secret' => null, 'strip_answer_thinking' => true,
+            'context_ttl_seconds' => 3600,
             'preserve_temporal_evidence' => false,
             'auto_time_scope' => true, 'auto_time_timezone' => 'Asia/Taipei', 'auto_outside_date_limit' => 3,
+            'sqlite_naive_timezone' => 'UTC', 'adaptive_capacity_ttl' => 30,
             'adaptive_context_tokens' => 0, 'adaptive_answer_tokens' => 2048, 'adaptive_safety_tokens' => 512,
             'focused_keywords' => true,
             'lookup_keyword_limit' => 3, 'complex_keyword_limit' => 6,
@@ -290,9 +308,15 @@ final class PureRAG
             if (!is_numeric($this->config[$key]) || !is_finite((float)$this->config[$key]) || $this->config[$key]<=0 || $this->config[$key]>$upper) throw new InvalidArgumentException('Invalid '.$key);
         }
         if (!is_numeric($this->config['fuzzy_weight']) || !is_finite((float)$this->config['fuzzy_weight']) || $this->config['fuzzy_weight']<0 || $this->config['fuzzy_weight']>1) throw new InvalidArgumentException('Invalid fuzzy_weight');
-        if (!is_string($this->config['auto_time_timezone']) || trim($this->config['auto_time_timezone'])==='') throw new InvalidArgumentException('Invalid auto_time_timezone.');
-        try { new DateTimeZone($this->config['auto_time_timezone']); }
-        catch (Exception $e) { throw new InvalidArgumentException('Invalid auto_time_timezone.'); }
+        foreach (['auto_time_timezone','sqlite_naive_timezone'] as $key) {
+            if (!is_string($this->config[$key]) || trim($this->config[$key])==='') throw new InvalidArgumentException('Invalid '.$key.'.');
+            try { new DateTimeZone($this->config[$key]); }
+            catch (Exception $e) { throw new InvalidArgumentException('Invalid '.$key.'.'); }
+        }
+        foreach (['http_response_max_bytes'=>[65536,134217728],'http_retries'=>[0,2],
+            'context_ttl_seconds'=>[1,86400],'adaptive_capacity_ttl'=>[0,300]] as $key=>$bounds) {
+            if (!is_int($this->config[$key]) || $this->config[$key]<$bounds[0] || $this->config[$key]>$bounds[1]) throw new InvalidArgumentException('Invalid '.$key.'.');
+        }
         $secret = $this->config['context_secret'];
         if ($secret !== null && (!is_string($secret) || strlen($secret) < 32)) throw new InvalidArgumentException('context_secret must be null or a server-owned secret of at least 32 bytes.');
         if (!is_bool($this->config['strip_answer_thinking'])) throw new InvalidArgumentException('strip_answer_thinking must be boolean.');
@@ -415,6 +439,7 @@ final class PureRAG
 
     private function begin(string $operation): void
     {
+        $this->tokenCountCache=[];
         $this->trace = $this->config['trace'] ? ['operation' => $operation, 'llm_calls' => [], 'events' => []] : [];
     }
 
@@ -443,45 +468,130 @@ final class PureRAG
             $headers[] = 'Authorization: Bearer ' . $key;
         }
         $start = microtime(true);
-        $ok = false;
+        $ok = false; $diagnostics=[];
         try {
             if ($this->config['transport'] !== null) {
-                // Callback signature: (method, url, body|null, headers): decoded API response array.
+                // Callback owns its HTTP implementation, size limits and retry policy.
                 $response = ($this->config['transport'])($method, $url, $body, $headers);
                 if (!is_array($response)) throw new RuntimeException('Transport must return a decoded response array.');
             } else {
-                if (!function_exists('curl_init')) throw new RuntimeException('cURL extension is required.');
-                $ch = curl_init($url);
-                if ($ch === false) throw new RuntimeException('Could not initialize cURL.');
-                try {
-                    $opts = [CURLOPT_RETURNTRANSFER => true, CURLOPT_HTTPHEADER => $headers,
-                        CURLOPT_TIMEOUT => $this->config['timeout'], CURLOPT_CONNECTTIMEOUT => $this->config['connect_timeout'],
-                        CURLOPT_FOLLOWLOCATION => false, CURLOPT_SSL_VERIFYPEER => true, CURLOPT_SSL_VERIFYHOST => 2];
-                    if ($method === 'POST') {
-                        $opts[CURLOPT_POST] = true;
-                        $opts[CURLOPT_POSTFIELDS] = self::json($body);
-                    }
-                    if (!curl_setopt_array($ch, $opts)) throw new RuntimeException('Could not configure cURL.');
-                    $raw = curl_exec($ch);
-                    $status = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
-                    if ($raw === false) throw new RuntimeException('LLM transport failed (cURL code ' . curl_errno($ch) . ').');
-                    if ($status < 200 || $status >= 300) throw new RuntimeException('LLM API returned HTTP ' . $status . '.');
-                    $response = json_decode($raw, true, 512, JSON_THROW_ON_ERROR);
-                    if (!is_array($response)) throw new RuntimeException('Unexpected LLM API response.');
-                } finally { unset($ch); }
+                $response=$this->curlRequest($method,$url,$body,$headers,$diagnostics);
             }
-            if (isset($response['error'])) throw new RuntimeException('LLM API returned an error.');
+            if (isset($response['error'])) {
+                $diagnostics['api_error_category']=self::safeApiError($response['error']);
+                throw new RuntimeException('LLM API returned an error.');
+            }
             $ok = true;
             return $response;
+        } catch (Throwable $e) {
+            // Exception messages and raw upstream bodies may echo a prompt, document or API key.
+            $diagnostics['error_type']=get_class($e);
+            throw $e;
         } finally {
             if ($this->config['trace']) $this->trace['llm_calls'][] = [
                 'method' => $method, 'path' => $path, 'ok' => $ok,
                 'duration_ms' => (int)round((microtime(true) - $start) * 1000),
-            ];
+            ]+$diagnostics;
         }
     }
 
-    private function complete(array $messages, float $temperature, bool $rejectTruncated = false, ?int $maxTokens = null): string
+    /** Emit only known categories, never upstream message/code text (even on debug). */
+    private static function safeApiError(mixed $error): string
+    {
+        $allowed=['context_length_exceeded','invalid_request_error','invalid_api_key','authentication_error',
+            'permission_error','rate_limit_exceeded','insufficient_quota','model_not_found','server_error','overloaded_error',
+            'invalid_model','invalid_argument','invalid_request','bad_request','not_found','service_unavailable'];
+        if (is_array($error)) foreach (['code','type'] as $key) {
+            if (is_string($error[$key]??null) && in_array(strtolower($error[$key]),$allowed,true)) return strtolower($error[$key]);
+        }
+        return 'upstream_error';
+    }
+
+    /** Bounded retries; never retry bad requests or an unknown/possibly-billed transport failure. */
+    private static function retryDelay(int $status, int $attempt, ?string $retryAfter, float $remaining): ?int
+    {
+        if (!in_array($status,[429,502,503,504],true)) return null;
+        $ms=250*(2**$attempt);
+        if ($retryAfter!==null) {
+            if (preg_match('/\A[0-9]+\z/',$retryAfter)) {
+                $seconds=(float)$retryAfter;
+            } elseif (preg_match('/\A[A-Za-z]{3}, [0-9]{2} [A-Za-z]{3} [0-9]{4} [0-9]{2}:[0-9]{2}:[0-9]{2} GMT\z/',$retryAfter)) {
+                $when=strtotime($retryAfter); $seconds=$when===false?0:max(0,$when-time());
+            } else $seconds=0;
+            // Do not shorten a long Retry-After and hammer an overloaded server.
+            if ($seconds>5) return null;
+            $ms=max($ms,(int)ceil(1000*$seconds));
+        }
+        return $ms+100 < $remaining*1000 ? $ms : null;
+    }
+
+    /** cURL writer enforces the cap while receiving bytes, not after allocating the entire response. */
+    private function curlRequest(string $method,string $url,?array $body,array $headers,array &$diagnostics): array
+    {
+        if (!function_exists('curl_init')) throw new RuntimeException('cURL extension is required.');
+        $payload=$method==='POST'?self::json($body):null;
+        $deadline=microtime(true)+$this->config['timeout'];
+        $cap=$this->config['http_response_max_bytes'];
+        $diagnostics['attempts']=[];
+        for ($attempt=0;;++$attempt) {
+            $remaining=(int)floor(1000*($deadline-microtime(true)));
+            if ($remaining<1) throw new RuntimeException('LLM transport deadline exceeded.');
+            $ch=curl_init($url);
+            if ($ch===false) throw new RuntimeException('Could not initialize cURL.');
+            $raw=''; $overflow=false; $retryAfter=null;
+            try {
+                $opts=[CURLOPT_HTTPHEADER=>$headers,CURLOPT_TIMEOUT_MS=>$remaining,
+                    CURLOPT_CONNECTTIMEOUT_MS=>min($remaining,$this->config['connect_timeout']*1000),
+                    CURLOPT_FOLLOWLOCATION=>false,CURLOPT_SSL_VERIFYPEER=>true,CURLOPT_SSL_VERIFYHOST=>2,
+                    CURLOPT_WRITEFUNCTION=>static function($ch,string $chunk)use(&$raw,&$overflow,$cap): int {
+                        $n=strlen($chunk);
+                        if ($n>$cap-strlen($raw)) { $overflow=true; return 0; }
+                        $raw.=$chunk; return $n;
+                    },
+                    CURLOPT_HEADERFUNCTION=>static function($ch,string $line)use(&$retryAfter): int {
+                        if (str_starts_with($line,'HTTP/')) $retryAfter=null;
+                        elseif (strncasecmp($line,'Retry-After:',12)===0) {
+                            $value=trim(substr($line,12)); $retryAfter=strlen($value)<=100?$value:null;
+                        }
+                        return strlen($line);
+                    }];
+                if ($method==='POST') { $opts[CURLOPT_POST]=true; $opts[CURLOPT_POSTFIELDS]=$payload; }
+                if (!curl_setopt_array($ch,$opts)) throw new RuntimeException('Could not configure cURL.');
+                $ok=curl_exec($ch); $status=(int)curl_getinfo($ch,CURLINFO_HTTP_CODE); $errno=curl_errno($ch);
+            } finally { unset($ch); }
+            $entry=['http_status'=>$status,'curl_errno'=>$errno,'response_bytes'=>strlen($raw)];
+            $diagnostics['http_status']=$status;
+            if ($overflow) {
+                $entry['error_code']='response_too_large'; $diagnostics['attempts'][]=$entry;
+                $diagnostics['error_code']='response_too_large';
+                throw new RuntimeException('LLM API response exceeds the configured byte limit.');
+            }
+            if ($ok===false) {
+                $entry['error_code']='curl_failure'; $diagnostics['attempts'][]=$entry;
+                throw new RuntimeException('LLM transport failed (cURL code '.$errno.').');
+            }
+            if ($status<200||$status>=300) {
+                $parsed=json_decode($raw,true,32);
+                $entry['api_error_category']=self::safeApiError(is_array($parsed)?($parsed['error']??null):null);
+                $diagnostics['api_error_category']=$entry['api_error_category'];
+                $delay=$attempt<$this->config['http_retries']?self::retryDelay($status,$attempt,$retryAfter,$deadline-microtime(true)):null;
+                if ($delay!==null) {
+                    $entry['retry_delay_ms']=$delay; $diagnostics['attempts'][]=$entry;
+                    unset($raw,$parsed); usleep($delay*1000); continue;
+                }
+                $diagnostics['attempts'][]=$entry;
+                throw new RuntimeException('LLM API returned HTTP '.$status.'.');
+            }
+            $diagnostics['attempts'][]=$entry;
+            // Successful retry must not carry a stale error category at the top level.
+            unset($diagnostics['api_error_category']);
+            $response=json_decode($raw,true,512,JSON_THROW_ON_ERROR);
+            if (!is_array($response)) throw new RuntimeException('Unexpected LLM API response.');
+            return $response;
+        }
+    }
+
+    private function complete(array $messages, float $temperature, bool $rejectTruncated = false, ?int $maxTokens = null, bool $allowEmptyTruncated = false): string
     {
         $model = self::nonempty((string)$this->config['model'], 'model');
         $response = $this->request('POST', '/chat/completions', [
@@ -493,6 +603,7 @@ final class PureRAG
             throw new RuntimeException('LLM evidence output was truncated.');
         }
         $content = $response['choices'][0]['message']['content'] ?? null;
+        if ($allowEmptyTruncated && $this->lastCompletionTruncated && ($content===null || (is_string($content) && trim($content)===''))) return '';
         if (!is_string($content) || trim($content) === '') throw new RuntimeException('LLM returned no text content.');
         return trim($content);
     }
@@ -687,12 +798,11 @@ final class PureRAG
         $document = array_replace($this->metadata($content, $fields), $document);
         $title = self::nonempty((string)($document['title'] ?? self::cut($content, 80)), 'title');
         $values = [$title, (string)($document['summary'] ?? ''), self::json(self::tags($document['tags'] ?? [])), $content];
-        $sql = 'INSERT INTO articles(title, summary, tags, content) VALUES(?,?,?,?)';
-        if (array_key_exists('created_at', $document)) {
-            if (!is_string($document['created_at']) || self::dateOnly($document['created_at']) === null) throw new InvalidArgumentException('Invalid created_at.');
-            $sql = 'INSERT INTO articles(title, summary, tags, content, created_at) VALUES(?,?,?,?,?)';
-            $values[] = $document['created_at'];
-        }
+        $now=(new DateTimeImmutable('now',new DateTimeZone('UTC')))->format('Y-m-d H:i:s.u P');
+        if (array_key_exists('created_at',$document) && !is_string($document['created_at'])) throw new InvalidArgumentException('Invalid created_at.');
+        $values[]=array_key_exists('created_at',$document)?$this->storageDate($document['created_at']):$now;
+        $values[]=$now;
+        $sql = 'INSERT INTO articles(title, summary, tags, content, created_at, updated_at) VALUES(?,?,?,?,?,?)';
         $stmt = $this->connection()->prepare($sql);
         $stmt->execute($values);
         return (int)$this->connection()->lastInsertId();
@@ -710,8 +820,8 @@ final class PureRAG
             if (!array_key_exists($field, $changes) && !empty($changes['auto_' . $field])) $fields[] = $field;
         }
         $data = array_replace($old, $this->metadata($content, $fields), $changes);
-        $stmt = $this->connection()->prepare('UPDATE articles SET title=?,summary=?,tags=?,content=?,updated_at=CURRENT_TIMESTAMP WHERE id=?');
-        $stmt->execute([self::nonempty((string)$data['title'], 'title'), (string)$data['summary'], self::json(self::tags($data['tags'])), $content, $id]);
+        $stmt = $this->connection()->prepare('UPDATE articles SET title=?,summary=?,tags=?,content=?,updated_at=? WHERE id=?');
+        $stmt->execute([self::nonempty((string)$data['title'], 'title'), (string)$data['summary'], self::json(self::tags($data['tags'])), $content, (new DateTimeImmutable('now',new DateTimeZone('UTC')))->format('Y-m-d H:i:s.u P'), $id]);
         return $stmt->rowCount() > 0;
     }
 
@@ -729,7 +839,7 @@ final class PureRAG
         $stmt = $this->connection()->prepare('SELECT * FROM articles WHERE id=?');
         $stmt->execute([$id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
-        return $row === false ? null : $this->normalize($row);
+        return $row === false ? null : $this->normalize($this->storedDates($row));
     }
 
     public function getDocument(int $id): ?array { $this->begin('getDocument'); return $this->fetchDocument($id); }
@@ -742,7 +852,7 @@ final class PureRAG
         $stmt->bindValue(1, $limit, PDO::PARAM_INT);
         $stmt->bindValue(2, $offset, PDO::PARAM_INT);
         $stmt->execute();
-        return array_map([$this,'normalize'], $stmt->fetchAll(PDO::FETCH_ASSOC));
+        return array_map(fn($row)=>$this->normalize($this->storedDates($row)), $stmt->fetchAll(PDO::FETCH_ASSOC));
     }
 
     /** Returns metadata only. Never opens, uploads, serves or deletes filesystem paths. */
@@ -766,8 +876,8 @@ final class PureRAG
         return [
             'id' => $doc['id'], 'title' => (string)($doc['title'] ?? ''),
             'summary' => (string)($doc['summary'] ?? ''), 'tags' => self::tags($doc['tags'] ?? []),
-            'content' => (string)($doc['content'] ?? ''), 'created_at' => (string)($doc['created_at'] ?? ''),
-            'updated_at' => (string)($doc['updated_at'] ?? ''),
+            'content' => (string)($doc['content'] ?? ''), 'created_at' => $this->localDateValue((string)($doc['created_at'] ?? ''),$this->config['auto_time_timezone']),
+            'updated_at' => $this->localDateValue((string)($doc['updated_at'] ?? ''),$this->config['auto_time_timezone']),
             'source_group' => $doc['source_group'] ?? 'default',
         ];
     }
@@ -785,14 +895,49 @@ final class PureRAG
 
     private function iterate(PDOStatement $stmt): Generator
     {
-        while (($row = $stmt->fetch(PDO::FETCH_ASSOC)) !== false) yield $row;
+        while (($row = $stmt->fetch(PDO::FETCH_ASSOC)) !== false) yield $this->storedDates($row);
     }
 
-    /** Optional caller-supplied publication-date preference; not a factual event date filter. */
+    /** ISO calendar dates or timestamps only; reject rollover, invalid tails and relative expressions. */
     private static function dateOnly(string $raw): ?string
     {
-        if (!preg_match('/\A(\d{4})-(\d{2})-(\d{2})(?:\z|[ T])/', trim($raw), $m)) return null;
-        return checkdate((int)$m[2], (int)$m[3], (int)$m[1]) ? $m[1].'-'.$m[2].'-'.$m[3] : null;
+        $raw=trim($raw);
+        if (!preg_match('/\A(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,6}))?)?(?: ?(Z|[+-](\d{2}):?(\d{2})))?)?\z/',$raw,$m)) return null;
+        if (!checkdate((int)$m[2],(int)$m[3],(int)$m[1])) return null;
+        if ((int)($m[4]??0)>23 || (int)($m[5]??0)>59 || (int)($m[6]??0)>59 || (int)($m[9]??0)>23 || (int)($m[10]??0)>59) return null;
+        // PHP rejects unusual offset minute/second formats; validated offsets never roll dates.
+        return $m[1].'-'.$m[2].'-'.$m[3];
+    }
+
+    private static function parseTimestamp(string $raw, string $zone): ?DateTimeImmutable
+    {
+        if (self::dateOnly($raw)===null) return null;
+        try { return new DateTimeImmutable(trim($raw),new DateTimeZone($zone)); }
+        catch (Exception $e) { return null; }
+    }
+
+    /** Date-only publication metadata is a calendar fact, not a UTC midnight instant. */
+    private function localDateValue(string $raw, string $naiveZone): string
+    {
+        $raw=trim($raw);
+        if (strlen($raw)===10 && self::dateOnly($raw)!==null) return $raw;
+        $time=self::parseTimestamp($raw,$naiveZone);
+        if ($time===null) return ''; // Invalid legacy/provider date means unknown, never a guessed date.
+        return $time->setTimezone(new DateTimeZone($this->config['auto_time_timezone']))->format('Y-m-d H:i:s.u P');
+    }
+
+    private function storedDates(array $row): array
+    {
+        foreach (['created_at','updated_at'] as $k) $row[$k]=$this->localDateValue((string)($row[$k]??''),$this->config['sqlite_naive_timezone']);
+        return $row;
+    }
+
+    private function storageDate(string $value): string
+    {
+        $time=self::parseTimestamp($value,$this->config['auto_time_timezone']);
+        if ($time===null) throw new InvalidArgumentException('Invalid created_at.');
+        if (strlen(trim($value))===10) return trim($value);
+        return $time->setTimezone(new DateTimeZone('UTC'))->format('Y-m-d H:i:s.u P');
     }
 
     private function temporalContext(array $options): array
@@ -806,6 +951,10 @@ final class PureRAG
         }
         $now = $options['current_time'] ?? null;
         if ($now !== null && (!is_string($now) || self::dateOnly($now) === null)) throw new InvalidArgumentException('Invalid current_time.');
+        if ($now!==null) {
+            $now=$this->localDateValue($now,$this->config['auto_time_timezone']);
+            if ($now==='') throw new InvalidArgumentException('Invalid current_time.');
+        }
         $data=['current_time'=>$now,'preferred_date_range'=>$range];
         $intent=$options['_time_scope']['intent'] ?? 'none';
         if ($intent!=='none') $data['time_intent']=$intent;
@@ -1011,6 +1160,7 @@ final class PureRAG
             $clock=new DateTimeImmutable('now',new DateTimeZone($this->config['auto_time_timezone']));
             $options['current_time']=$clock->format('Y-m-d H:i:s P');
         }
+        if (isset($options['current_time'])) $options['current_time']=$this->temporalContext($options)['current_time'];
         $this->resolveTime($query,$options);
         return $options;
     }
@@ -1498,7 +1648,7 @@ final class PureRAG
             $doc['core_content_only'] = $coreContentOnly;
             $doc['base_score'] = $score;
             $doc['score_breakdown'] = $parts;
-            $doc['_time'] = $doc['created_at'] === '' ? false : strtotime($doc['created_at']);
+            $doc['_time'] = self::parseTimestamp($doc['created_at'],$this->config['auto_time_timezone'])?->getTimestamp() ?? false;
             if ($range !== null) {
                 $date = self::dateOnly($doc['created_at']);
                 $doc['in_preferred_date_range'] = $date !== null && $date >= $range['start'] && $date <= $range['end'];
@@ -2068,6 +2218,18 @@ final class PureRAG
         return ['groups'=>$groups,'stats'=>$stats,'decisions'=>$decisions,'unread'=>$unread];
     }
 
+    private static function referenceBlock(array $ref, string $citation): string
+    {
+        $raw = ($ref['type'] ?? '') === 'raw_full';
+        $block = '['.$citation.'] '.$ref['title'].($raw ? " (full original document)\n" : ' (AI-extracted evidence; original chars '.implode('–',$ref['original_range']).")\n");
+        if (array_key_exists('document_created_at',$ref)) $block .= 'Document publication/creation metadata (not event date): '.($ref['document_created_at'] !== '' ? $ref['document_created_at'] : 'unknown')."\n";
+        if (array_key_exists('temporal_context', $ref)) {
+            $block .= 'Temporal evidence: '.($ref['temporal_context'] ?? 'No time condition identified in this extract')."\n";
+        }
+        $block .= $ref['content']."\n\n";
+        return $block;
+    }
+
     /** Prioritize one evidence unit per document, then subsequent units. Never silently truncate a unit. */
     private function assembleEvidence(array $read, int $limit): array
     {
@@ -2078,13 +2240,7 @@ final class PureRAG
         for ($i=0; $i<$max; ++$i) foreach ($groups as $group) {
             if (!isset($group[$i])) continue;
             $ref = $group[$i]; $citation = 'D'.(count($refs)+1);
-            $raw = ($ref['type'] ?? '') === 'raw_full';
-            $block = '['.$citation.'] '.$ref['title'].($raw ? " (full original document)\n" : ' (AI-extracted evidence; original chars '.implode('–',$ref['original_range']).")\n");
-            if (array_key_exists('document_created_at',$ref)) $block .= 'Document publication/creation metadata (not event date): '.($ref['document_created_at'] !== '' ? $ref['document_created_at'] : 'unknown')."\n";
-            if (array_key_exists('temporal_context', $ref)) {
-                $block .= 'Temporal evidence: '.($ref['temporal_context'] ?? 'No time condition identified in this extract')."\n";
-            }
-            $block .= $ref['content']."\n\n";
+            $block=self::referenceBlock($ref,$citation);
             $cost = self::length($block);
             if ($used + $cost > $limit) { $omitted[] = ['id'=>$ref['id'],'original_range'=>$ref['original_range']]; continue; }
             $context .= $block; $used += $cost;
@@ -2142,7 +2298,7 @@ final class PureRAG
         if ($this->config['context_secret'] === null) return null;
         $time = $this->temporalContext($options);
         return hash('sha256', self::json([self::VERSION,$key,$this->config['base_url'],$this->config['model'],
-            $cfg,$limit,$options['auto_time_scope'] ?? $this->config['auto_time_scope'],$this->config['auto_time_timezone'],$this->config['auto_outside_date_limit'],
+            $cfg,$limit,$this->config['context_ttl_seconds'],$this->config['sqlite_naive_timezone'],$options['auto_time_scope'] ?? $this->config['auto_time_scope'],$this->config['auto_time_timezone'],$this->config['auto_outside_date_limit'],
             ($options['_time_scope']['source'] ?? '')==='manual'?$time['preferred_date_range']:null, $time['current_time'] === null ? null : self::dateOnly($time['current_time']),
             $options['max_results'] ?? $this->config['max_results'], $options['_host_outside_limit'] ?? null,
             $options['list_max_results'] ?? $this->config['list_max_results'], $this->config['weights'], $this->config['time_bonus'], $this->config['time_half_life_days'],
@@ -2160,8 +2316,14 @@ final class PureRAG
     private function validStateSignature(string $scope, array $state): bool
     {
         if (!is_string($state['signature'] ?? null)) return false;
-        try { return hash_equals($this->stateSignature($scope,$state),$state['signature']); }
-        catch (JsonException $e) { return false; }
+        try { $valid=hash_equals($this->stateSignature($scope,$state),$state['signature']); }
+        catch (JsonException $e) { $valid=false; }
+        if (!$valid) { $this->event('context_rejected',['reason'=>'invalid_signature']); return false; }
+        $issued=$state['issued_at'] ?? null; $now=time();
+        if (!is_int($issued) || $issued>$now || $now-$issued >= $this->config['context_ttl_seconds']) {
+            $this->event('context_rejected',['reason'=>'expired_or_invalid_issued_at']); return false;
+        }
+        return true;
     }
 
     private function planQuery(string $query, array $options, ?array $previous): array
@@ -2206,32 +2368,46 @@ final class PureRAG
     /** Native llama.cpp endpoints on the configured trusted API host, never a third party. */
     private function adaptiveCapacity(): int
     {
-        $sizes=[];
+        if ($this->capacityCache!==null && microtime(true)<$this->capacityCacheUntil) {
+            $this->event('adaptive_capacity',['cached'=>true,'context_tokens'=>$this->capacityCache]+$this->capacityDiagnostics);
+            return $this->capacityCache;
+        }
+        $sizes=[]; $issues=[];
         try {
             $props=$this->request('GET','/props',null,true);
             $n=$props['default_generation_settings']['n_ctx'] ?? null;
             if (is_int($n) && $n>0) $sizes[]=$n;
-        } catch (Exception $e) { /* optional endpoint */ }
+            else $issues['props']='missing_capacity';
+        } catch (Exception $e) { $issues['props']=get_class($e); }
         try {
             $slots=$this->request('GET','/slots',null,true);
-            foreach ($slots as $slot) if (is_array($slot) && is_int($slot['n_ctx'] ?? null) && $slot['n_ctx']>0) $sizes[]=$slot['n_ctx'];
-        } catch (Exception $e) { /* optional endpoint */ }
+            $found=false;
+            foreach ($slots as $slot) if (is_array($slot) && is_int($slot['n_ctx'] ?? null) && $slot['n_ctx']>0) { $sizes[]=$slot['n_ctx']; $found=true; }
+            if (!$found) $issues['slots']='missing_capacity';
+        } catch (Exception $e) { $issues['slots']=get_class($e); }
         if ($this->config['adaptive_context_tokens']>0) $sizes[]=$this->config['adaptive_context_tokens'];
+        $this->capacityDiagnostics=['endpoint_issues'=>$issues];
+        $this->event('adaptive_capacity',['cached'=>false,'sizes'=>$sizes]+$this->capacityDiagnostics);
         if (!$sizes) throw new RuntimeException('Cannot detect llama.cpp per-slot context.');
         $capacity=min($sizes);
         if ($capacity <= $this->config['adaptive_answer_tokens']+$this->config['adaptive_safety_tokens']) throw new RuntimeException('Context too small for generation reserve.');
+        $this->capacityCache=$capacity;
+        $this->capacityCacheUntil=microtime(true)+$this->config['adaptive_capacity_ttl'];
         return $capacity;
     }
 
-    private function promptTokens(array $messages): int
+    private function promptTokens(array $messages, bool $fresh = false): int
     {
         $bytes=0; foreach ($messages as $message) $bytes+=strlen($message['content']);
         if ($bytes>1024*1024) throw new RuntimeException('Native token measurement exceeds safe payload size.');
+        $key=hash('sha256',self::json(array_values($messages)));
+        if (!$fresh && isset($this->tokenCountCache[$key])) return $this->tokenCountCache[$key];
         $template=$this->request('POST','/apply-template',['messages'=>array_values($messages)],true);
         if (!is_string($template['prompt'] ?? null) || $template['prompt']==='') throw new RuntimeException('Invalid llama.cpp template response.');
         $tokens=$this->request('POST','/tokenize',['content'=>$template['prompt'],'add_special'=>true,'parse_special'=>true],true);
         if (!is_array($tokens['tokens'] ?? null) || !$tokens['tokens']) throw new RuntimeException('Invalid llama.cpp tokenizer response.');
-        return count($tokens['tokens']);
+        if (count($this->tokenCountCache)>=128) $this->tokenCountCache=[];
+        return $this->tokenCountCache[$key]=count($tokens['tokens']);
     }
 
     private function adaptiveCount(string $query, array $options, array $ctx, array $plan): int
@@ -2297,7 +2473,8 @@ final class PureRAG
         try { $tokens=$this->adaptiveCount($query,$options,$ctx,$plan); }
         catch (Exception $e) {
             $ctx=$this->assembleEvidence($this->readEvidence($plan['standalone_query'],$documents,$readOptions),$limit);
-            $ctx['adaptive_stats']=['fallback'=>true,'reason'=>'tokenizer_unavailable_or_payload_limit']; return $ctx;
+            $ctx['adaptive_stats']=['fallback'=>true,'reason'=>'tokenizer_unavailable_or_payload_limit','failure_type'=>get_class($e)];
+            $this->event('adaptive_fallback',$ctx['adaptive_stats']); return $ctx;
         }
         $initial=$tokens;
         $dropOrder=array_keys($groups);
@@ -2360,6 +2537,7 @@ final class PureRAG
             'prompt_tokens'=>$tokens,'full_documents'=>$full,'extracted_documents'=>$extracted,'attempted_documents'=>$attempted,
             'excluded_documents'=>$skipped,'reading_calls'=>$stats['reading_api_calls'],'reused'=>false];
         $ctx['adaptive_stats']['compression_order']=array_map(static fn($i)=>(string)$documents[$i]['id'],array_keys($order));
+        $ctx['adaptive_stats']['drop_order']=array_map(static fn($i)=>(string)$documents[$i]['id'],$dropOrder);
         $this->event('adaptive_read',$ctx['adaptive_stats']);
         return $ctx;
     }
@@ -2373,11 +2551,16 @@ final class PureRAG
         $limit = $options['context_limit'] ?? $this->config['context_limit'];
         if (!is_int($limit) || $limit < 1) throw new InvalidArgumentException('context_limit must be a positive integer.');
         $signature = $this->contextSignature($options,$cfg,$limit);
-        $capacity=null;
+        $options['_context_signature']=$signature;
+        $capacity=null; $capacityFailure=[];
         if ($cfg['reading_mode']==='adaptive') {
             $options['_adaptive_selection']=true;
             $options['_automatic_keywords']=!array_key_exists('keywords',$options);
-            try { $capacity=$this->adaptiveCapacity(); } catch (Exception $e) { /* optional native API; deep fallback */ }
+            try { $capacity=$this->adaptiveCapacity(); }
+            catch (Exception $e) {
+                $capacityFailure=['failure_type'=>get_class($e),'capacity_diagnostics'=>$this->capacityDiagnostics];
+                $this->event('adaptive_fallback',['reason'=>'context_unavailable']+$capacityFailure);
+            }
         }
         $previous = $options['previous_context'] ?? null;
         if ($signature === null || !is_array($previous) || !is_string($previous['signature'] ?? null)
@@ -2405,7 +2588,7 @@ final class PureRAG
         }
         if ($capacity!==null && $previous!==null) {
             try { if ($this->adaptiveCount($query,$options,$previous,['standalone_query'=>$query])+$this->config['adaptive_answer_tokens']+$this->config['adaptive_safety_tokens']>$capacity) $previous=null; }
-            catch (Exception $e) { $previous=null; }
+            catch (Exception $e) { $this->event('adaptive_reuse_rejected',['reason'=>'token_measurement','failure_type'=>get_class($e)]); $previous=null; }
         }
         $plan = ['action'=>'SEARCH','standalone_query'=>$query,'keywords'=>[],'expanded_keywords'=>[],'query_type'=>'lookup','fallback'=>false];
         $enabled = $options['query_planner'] ?? $this->config['query_planner'];
@@ -2422,7 +2605,7 @@ final class PureRAG
             }
             if ($capacity!==null && $plan['action']==='REUSE' && $previous!==null) {
                 try { if ($this->adaptiveCount($query,$options,$previous,$plan)+$this->answerReserve($plan,$capacity)+$this->config['adaptive_safety_tokens']>$capacity) $plan['action']='SEARCH'; }
-                catch (Exception $e) { $plan['action']='SEARCH'; }
+                catch (Exception $e) { $this->event('adaptive_reuse_rejected',['reason'=>'token_measurement','failure_type'=>get_class($e)]); $plan['action']='SEARCH'; }
             }
             if ($plan['action'] !== 'REUSE' && $cfg['reading_mode'] !== 'all') {
                 if (!$plan['keywords'] && !empty($options['_period_subject'])) {
@@ -2451,8 +2634,8 @@ final class PureRAG
             if ($capacity!==null) {
                 $n=$this->adaptiveCount($query,$options,$ctx,$plan);
                 $full=count(array_filter($ctx['references'],static fn($ref)=>($ref['type'] ?? '')==='raw_full'));
-                $ctx['adaptive_stats']=['fallback'=>false,'context_tokens'=>$capacity,'prompt_budget'=>$capacity-$this->answerReserve($plan,$capacity)-$this->config['adaptive_safety_tokens'],'answer_reserved_tokens'=>$this->answerReserve($plan,$capacity),'initial_prompt_tokens'=>$n,'prompt_tokens'=>$n,'full_documents'=>$full,'extracted_documents'=>count($ctx['references'])-$full,'attempted_documents'=>0,'reading_calls'=>0,'reused'=>true];
-            } elseif ($cfg['reading_mode']==='adaptive') $ctx['adaptive_stats']=['fallback'=>true,'reason'=>'context_unavailable'];
+                $ctx['adaptive_stats']=['fallback'=>false,'context_tokens'=>$capacity,'prompt_budget'=>$capacity-$this->answerReserve($plan,$capacity)-$this->config['adaptive_safety_tokens'],'answer_reserved_tokens'=>$this->answerReserve($plan,$capacity),'initial_prompt_tokens'=>$n,'prompt_tokens'=>$n,'full_documents'=>$full,'extracted_documents'=>count($ctx['references'])-$full,'attempted_documents'=>0,'reading_calls'=>0,'reused'=>true,'drop_order'=>$previous['drop_order'] ?? []];
+            } elseif ($cfg['reading_mode']==='adaptive') $ctx['adaptive_stats']=['fallback'=>true,'reason'=>'context_unavailable']+$capacityFailure;
         } else {
             $listMax = $options['list_max_results'] ?? $this->config['list_max_results'];
             if ($listMax !== null && (!is_int($listMax) || $listMax < 1)) throw new InvalidArgumentException('list_max_results must be null or positive integer.');
@@ -2501,7 +2684,7 @@ final class PureRAG
             } else {
                 $ctx = $cfg['reading_mode'] === 'quick' ? $this->assemble($result['documents'],$limit,$options['_time_scope']['intent']!=='none')
                     : $this->assembleEvidence($this->readEvidence($plan['standalone_query'],$result['documents'],$readOptions),$limit);
-                if ($cfg['reading_mode']==='adaptive') $ctx['adaptive_stats']=['fallback'=>true,'reason'=>'context_unavailable'];
+                if ($cfg['reading_mode']==='adaptive') $ctx['adaptive_stats']=['fallback'=>true,'reason'=>'context_unavailable']+$capacityFailure;
             }
             $ctx += ['keywords'=>$result['keywords'],'expanded_keywords'=>$result['expanded_keywords'] ?? [],'candidate_selection'=>$selection,'reading_mode'=>$cfg['reading_mode'],'date_priority'=>$result['date_priority'] ?? null];
             if ($active) {
@@ -2523,9 +2706,9 @@ final class PureRAG
         $ctx['time_scope']=$this->timeDiagnostics($options,$ctx['date_priority'] ?? null);
         if (isset($ctx['adaptive_stats'])) $ctx['adaptive_stats']['time_scope']=$ctx['time_scope'];
         if (isset($ctx['reading_stats'])) $ctx['reading_stats']['time_scope']=$ctx['time_scope'];
-        $state = $signature === null ? null : ['question'=>$plan['action'] === 'REUSE' ? ($previous['question'] ?? $plan['standalone_query']) : $plan['standalone_query'],'context'=>$ctx['context'],
+        $state = $signature === null ? null : ['issued_at'=>$plan['action']==='REUSE' ? $previous['issued_at'] : time(),'question'=>$plan['action'] === 'REUSE' ? ($previous['question'] ?? $plan['standalone_query']) : $plan['standalone_query'],'context'=>$ctx['context'],
             'references'=>$ctx['references'],'keywords'=>$ctx['keywords'],'expanded_keywords'=>$ctx['expanded_keywords'],'candidate_selection'=>$ctx['candidate_selection'],'date_priority'=>$ctx['date_priority'],
-            'incomplete'=>$incomplete,'time_scope'=>$options['_time_scope'],'omitted_evidence'=>$ctx['omitted_evidence'] ?? [],
+            'incomplete'=>$incomplete,'time_scope'=>$options['_time_scope'],'drop_order'=>$ctx['adaptive_stats']['drop_order'] ?? [],'omitted_evidence'=>$ctx['omitted_evidence'] ?? [],
             'read_ids'=>$plan['action'] === 'REUSE' ? ($previous['read_ids'] ?? []) : array_values(array_unique(array_map('strval',array_column(($cfg['reading_mode']==='adaptive' && empty($ctx['adaptive_stats']['fallback'])) ? array_merge($ctx['references'],array_filter($ctx['reading_decisions'] ?? [],static fn($d)=>in_array($d['state'],['kept','skipped'],true))) : (isset($ctx['reading_decisions']) ? array_filter($ctx['reading_decisions'],static fn($d) => in_array($d['state'],['kept','skipped'],true)) : $ctx['references']),'id'))))];
         if ($state !== null) $state['signature'] = $this->stateSignature($signature,$state);
         return $ctx + ['query_plan'=>$plan,'retrieval_action'=>$plan['action'],'conversation_context'=>$state,'incomplete_evidence'=>$incomplete];
@@ -2537,9 +2720,12 @@ final class PureRAG
         if (!is_array($history)) throw new InvalidArgumentException('history must be an array.');
         $limit = $options['history_limit'] ?? $this->config['history_limit'];
         if (!is_int($limit) || $limit < 0) throw new InvalidArgumentException('history_limit must be nonnegative.');
+        foreach ($history as $msg) {
+            if (!is_array($msg) || !in_array($msg['role'] ?? '', ['user','assistant'], true) || !is_string($msg['content'] ?? null)
+                || preg_match('//u',$msg['content'])!==1) throw new InvalidArgumentException('Invalid history message.');
+        }
         $kept = []; $used = 0;
         foreach (array_reverse($history) as $msg) {
-            if (!is_array($msg) || !in_array($msg['role'] ?? '', ['user','assistant'], true) || !is_string($msg['content'] ?? null)) throw new InvalidArgumentException('Invalid history message.');
             $n = self::length($msg['content']);
             if ($used + $n > $limit) break;
             if (trim($msg['content']) === '') continue;
@@ -2592,6 +2778,52 @@ final class PureRAG
         return $messages;
     }
 
+    private function fitFinalPrompt(string $query, array $options, array &$ctx, array &$messages): int
+    {
+        $stats=&$ctx['adaptive_stats'];
+        $reserve=$stats['answer_reserved_tokens']??$this->config['adaptive_answer_tokens'];
+        $capacity=$stats['context_tokens']; $safety=$this->config['adaptive_safety_tokens'];
+        $actual=$this->promptTokens($messages,true); $initial=$actual;
+        $drop=array_merge($stats['drop_order']??[],array_reverse(array_map('strval',array_column($ctx['references'],'id'))));
+        $drop=array_values(array_unique($drop)); $removed=[];
+        while ($capacity-$actual-$safety<$reserve) {
+            $existing=array_fill_keys(array_map('strval',array_column($ctx['references'],'id')),true);
+            $id=null;
+            while ($drop) { $next=array_shift($drop); if (isset($existing[$next])) { $id=(string)$next; break; } }
+            if ($id===null) throw new RuntimeException('Question and conversation exceed final adaptive context budget.');
+            $removed[]=$id; $kept=[];
+            $alreadyOmitted=false;
+            foreach ($ctx['omitted_evidence']??[] as $item) if ((string)$item['id']===$id) { $alreadyOmitted=true; break; }
+            foreach ($ctx['references'] as $ref) {
+                if ((string)$ref['id']===$id) $ctx['omitted_evidence'][]=['id'=>$ref['id'],'original_range'=>$ref['original_range']??[1,self::length($ref['content'])],'reason'=>'final_token_budget'];
+                else $kept[]=$ref;
+            }
+            $ctx['references']=$kept; $ctx['context']='';
+            foreach ($kept as $ref) $ctx['context'].=self::referenceBlock($ref,$ref['citation']);
+            $ctx['context_chars']=self::length($ctx['context']); $ctx['incomplete_evidence']=true;
+            if (!$alreadyOmitted && isset($ctx['evidence_accounting'])) ++$ctx['evidence_accounting']['omitted_by_limit'];
+            $messages=$this->answerMessages($query,$options,$ctx);
+            $actual=$this->promptTokens($messages,true);
+        }
+        if ($removed) {
+            $full=count(array_filter($ctx['references'],static fn($ref)=>($ref['type']??'')==='raw_full'));
+            $stats['full_documents']=$full; $stats['extracted_documents']=count($ctx['references'])-$full;
+            $stats['excluded_documents']=($stats['excluded_documents']??0)+count($removed);
+            $stats['final_budget_dropped_ids']=$removed; $stats['final_budget_initial_tokens']=$initial;
+            $this->event('final_budget_repair',['dropped_ids'=>$removed,'initial_tokens'=>$initial,'prompt_tokens'=>$actual]);
+            if ($ctx['conversation_context']!==null) {
+                $state=$ctx['conversation_context'];
+                $state['context']=$ctx['context']; $state['references']=$ctx['references'];
+                $state['omitted_evidence']=$ctx['omitted_evidence']; $state['incomplete']=true;
+                $state['read_ids']=array_values(array_diff($state['read_ids'],$removed));
+                $state['signature']=$this->stateSignature($options['_context_signature'],$state);
+                $ctx['conversation_context']=$state;
+            }
+        }
+        $stats['prompt_tokens']=$actual;
+        return $stats['answer_max_tokens']=$capacity-$actual-$safety;
+    }
+
     /** history is caller-owned array of user/assistant messages; never persisted. */
     public function ask(string $query, array $options = []): array
     {
@@ -2599,23 +2831,26 @@ final class PureRAG
         $options=self::publicOptions($options);
         $query=self::nonempty($query,'query');
         $ctx=$this->contextForQuery($query,$options);
-        $incomplete=$ctx['incomplete_evidence'];
         $messages=$this->answerMessages($query,$options,$ctx);
         $maxTokens=null;
-        if (isset($ctx['adaptive_stats']['prompt_tokens'])) {
-            $actual=$this->promptTokens($messages);
-            $maxTokens=$ctx['adaptive_stats']['context_tokens']-$actual-$this->config['adaptive_safety_tokens'];
-            if ($maxTokens<($ctx['adaptive_stats']['answer_reserved_tokens']??$this->config['adaptive_answer_tokens'])) throw new RuntimeException('Adaptive final prompt exceeds context budget.');
-            $ctx['adaptive_stats']['prompt_tokens']=$actual;
-            $ctx['adaptive_stats']['answer_max_tokens']=$maxTokens;
-        }
+        if (isset($ctx['adaptive_stats']['prompt_tokens'])) $maxTokens=$this->fitFinalPrompt($query,$options,$ctx,$messages);
+        $incomplete=$ctx['incomplete_evidence'];
         // Still call the model for a language-appropriate insufficient-data answer.
-        $answer=$this->complete($messages,(float)($options['temperature'] ?? $this->config['answer_temperature']),false,$maxTokens);
-        if ($maxTokens!==null) $ctx['adaptive_stats']['answer_truncated']=$this->lastCompletionTruncated;
+        $answer=$this->complete($messages,(float)($options['temperature'] ?? $this->config['answer_temperature']),false,$maxTokens,true);
+        $truncated=$this->lastCompletionTruncated; $errorCode=null;
+        if ($maxTokens!==null) $ctx['adaptive_stats']['answer_truncated']=$truncated;
         if ($this->config['strip_answer_thinking']) {
-            $answer = self::structuredText($answer);
-            if ($answer === '') throw new UnexpectedValueException('LLM answer contains no text after reasoning cleanup.');
+            try { $answer = self::structuredText($answer); }
+            catch (UnexpectedValueException $e) {
+                if (!$truncated) throw $e;
+                $answer=''; $errorCode='REASONING_TRUNCATED';
+            }
         }
-        return ['answer'=>$answer,'keywords'=>$ctx['keywords'],'references'=>$ctx['references'], 'context_chars'=>$ctx['context_chars'],'has_context'=>count($ctx['references']) > 0, 'reading_mode'=>$ctx['reading_mode'], 'incomplete_evidence'=>$incomplete] + array_intersect_key($ctx, array_flip(['reading_stats','reading_decisions','omitted_evidence','date_priority','query_plan','retrieval_action','conversation_context','candidate_omissions','expanded_keywords','candidate_selection','adaptive_stats','evidence_accounting','constellation','document_priorities','time_scope']));
+        if ($answer==='') {
+            if (!$truncated) throw new UnexpectedValueException('LLM answer contains no text after reasoning cleanup.');
+            $errorCode=$errorCode??'ANSWER_TRUNCATED_EMPTY';
+        }
+        if ($truncated) $this->event('answer_truncated',['error_code'=>$errorCode,'has_answer'=>$answer!=='']);
+        return ['answer'=>$answer,'answer_truncated'=>$truncated,'error_code'=>$errorCode,'keywords'=>$ctx['keywords'],'references'=>$ctx['references'], 'context_chars'=>$ctx['context_chars'],'has_context'=>count($ctx['references']) > 0, 'reading_mode'=>$ctx['reading_mode'], 'incomplete_evidence'=>$incomplete] + array_intersect_key($ctx, array_flip(['reading_stats','reading_decisions','omitted_evidence','date_priority','query_plan','retrieval_action','conversation_context','candidate_omissions','expanded_keywords','candidate_selection','adaptive_stats','evidence_accounting','constellation','document_priorities','time_scope']));
     }
 }

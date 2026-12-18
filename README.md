@@ -1,6 +1,6 @@
 # Pure PHP RAG Engine
 
-> **數學引擎 / Math Engine alpha.12-math.5 · Web Demo alpha.9**
+> **數學引擎 / Math Engine alpha.12-math.6 · Web Demo alpha.10**
 >
 > 目前 main 已採用數學引擎。Alpha.10/11 的舊 adaptive 決策路徑已移除；Quick、Deep、All、API 與 SQLite 結構仍保留。SDK 預設 Deep 以維持整合相容性，Demo 預設 Adaptive。舊 `adaptive_pipeline`、`mathematical_policy` 設定不再切換策略。
 >
@@ -28,7 +28,7 @@
 
 *An LLM-assisted, document-centric RAG engine designed for local and smaller language models. No embeddings, vector database, or Composer required.*
 
-**目前版本：** SDK v0.1.0-alpha.12-math.5 · Web Demo v0.1.0-alpha.9
+**目前版本：** SDK v0.1.0-alpha.12-math.6 · Web Demo v0.1.0-alpha.10
 
 **[線上測試 / Live Demo](https://test2.ddmmbb.org/test/rag/PureRAG-2.php)** · [下載 PureRAG.php](https://raw.githubusercontent.com/ddmmbb-2/Pure-PHP-RAG-Engine/main/PureRAG.php) · [完整專案 ZIP](https://github.com/ddmmbb-2/Pure-PHP-RAG-Engine/archive/refs/heads/main.zip)
 
@@ -190,6 +190,21 @@ print_r($result['time_scope']);
 - 當宿主設定伺服器端 `context_secret`、`context_key` 並提供前一輪簽署的 `conversation_context`，同一主題 REUSE/EXPAND 可繼承期間；切換期間須重新搜尋。跨日、資料／權限範圍變更、舊版或遭竄改 Context 不重用。Demo 仍採歷史訊息重新搜尋，不保存簽署證據狀態。
 - Demo 顯示解析出的區間與候選數，手動日期留空即可；單篇新增文件可填原始發文日期，批次匯入仍使用資料庫建立日期（UTC）。時間語句目前以常見繁體中文與明確數字日期為主；日期不明確時不猜造單一期間。
 
+### Math.6 — 穩定性與安全性
+
+本次只強化穩定性，不改動 SQLite 全表掃描、rank 記憶體保留結構、關鍵字評分、N-gram 模糊星圖或閱讀策略。
+
+| 項目 | 預設與行為 |
+| --- | --- |
+| 時區 | `auto_time_timezone=Asia/Taipei`；日期時間統一轉換後比較。SQLite 新寫入使用明確 UTC offset；舊無時區時間以 `sqlite_naive_timezone=UTC` 解讀，外部 provider 無時區時間以自動時區解讀。日期（YYYY-MM-DD）保持原日。 |
+| 容量快取 | `adaptive_capacity_ttl=30` 秒，僅同一 SDK 實例內成功的容量結果；設 0 停用。精確相同的 token 測量在單次操作內快取，最終 Prompt 仍重新測量。失敗時 stats / trace 提供失敗類型。 |
+| 最終容量不足 | 優先依原有排除順序移除低優先證據、重新測量並同步引用與簽署狀態；回傳 `adaptive_stats.final_budget_dropped_ids`、`incomplete_evidence`。若問題與歷史本身仍放不下，明確失敗，不默默生成超限回答。 |
+| 截斷回答 | `ask()` 增加 `answer_truncated`、`error_code`。已有部分答案可保留；未閉合的思考區塊或空答案回傳空字串及錯誤碼，不丟失檢索來源。呼叫端應檢查旗標，不將截斷或空答案視為完整結果。 |
+| 簽署狀態 | `context_ttl_seconds=3600` 秒，簽章包含 `issued_at`，REUSE 不延長期限；逾期、未簽署或舊版狀態不重用。仍須使用伺服器提供的 context key / secret 做權限與資料版本隔離。 |
+| HTTP | `http_response_max_bytes=16777216`（16 MiB），接收時限制大小；`http_retries=0` 預設不重試，最多可設定 2 次，僅 429/502/503/504 適用退避並受總 timeout 限制。Trace 顯示 HTTP 狀態、cURL 錯誤碼、嘗試次數與安全的錯誤分類，不記錄上游原始錯誤訊息或金鑰。自訂 transport 需自行提供大小限制和重試。 |
+
+既有資料庫不執行遷移或批次改寫。如果舊系統以台灣時間而不是 UTC 寫入無時區 SQLite 時間，需設定 `sqlite_naive_timezone => 'Asia/Taipei'`；若混用了兩種無時區格式，宿主須先確認歷史資料的實際時區。請勿把匯入時間當作原始發文時間。新增資料拒絕無效日期時間；既有無效日期視為未知。
+
 ### 自適應閱讀 / Adaptive mode
 
 既有預設 `deep` 不變。使用支援原生 tokenizer API 的 llama.cpp 時，可在 SDK 設定中啟用：
@@ -253,6 +268,6 @@ php -S 127.0.0.1:8000
 
 ## 開發狀態與授權 / Development & License
 
-目前為 Alpha 版本。alpha.9 已有 42 項模擬 transport 測試，可執行 `php PureRAG-alpha9-tests.php`；另保留 [原有測試](tests/) 及 [舊版應用程式說明](README-legacy.md)。alpha.10 新增 `php PureRAG-alpha10-tests.php`，涵蓋模擬原生 tokenizer、少量全選、跨候選上限補選、容量控制與超長文合併。alpha.11 新增 `php PureRAG-alpha11-tests.php` 測試自適應策略、精確查詢、圖譜擴散、閱讀順序及證據計數。Math.5 新增 `php tests/auto-time-test.php`：測試相對時間、民國日期、跨年／閏年、手動優先、跨期候選、兩層關鍵字、對話簽署、各閱讀模式與時區。模擬測試不代表真實模型的召回率或答案品質保證。
+目前為 Alpha 版本。alpha.9 已有 42 項模擬 transport 測試，可執行 `php PureRAG-alpha9-tests.php`；另保留 [原有測試](tests/) 及 [舊版應用程式說明](README-legacy.md)。alpha.10 新增 `php PureRAG-alpha10-tests.php`，涵蓋模擬原生 tokenizer、少量全選、跨候選上限補選、容量控制與超長文合併。alpha.11 新增 `php PureRAG-alpha11-tests.php` 測試自適應策略、精確查詢、圖譜擴散、閱讀順序及證據計數。Math.5 新增 `php tests/auto-time-test.php`：測試相對時間、民國日期、跨年／閏年、手動優先、跨期候選、兩層關鍵字、對話簽署、各閱讀模式與時區。Math.6 新增 `php tests/stability-test.php` 和 `php tests/http-test.php`，分別涵蓋時區、截斷、簽章、容量與原生本機 HTTP 容錯。原生 HTTP 測試需 PHP CLI、cURL、proc_open。模擬測試不代表真實模型的召回率或答案品質保證。
 
 本專案採用 [MIT License](LICENSE)，歡迎使用、修改與分享，也歡迎透過 [GitHub Issues](https://github.com/ddmmbb-2/Pure-PHP-RAG-Engine/issues) 提供實測案例及建議。
