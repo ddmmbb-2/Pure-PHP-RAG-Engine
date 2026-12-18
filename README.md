@@ -1,10 +1,10 @@
 # Pure PHP RAG Engine
 
-> **數學引擎實驗分支 / Math Engine alpha.12-math.4 · Web Demo alpha.8**
+> **數學引擎 / Math Engine alpha.12-math.5 · Web Demo alpha.9**
 >
-> 此分支已移除 Alpha.10/11 的舊 adaptive 決策路徑，Adaptive 僅使用數學策略。原 main 分支保持不變；Quick、Deep、All、API 與 SQLite 結構仍保留。SDK 預設 Deep 以維持整合相容性，Demo 預設 Adaptive。舊 `adaptive_pipeline`、`mathematical_policy` 設定不再切換策略。
+> 目前 main 已採用數學引擎。Alpha.10/11 的舊 adaptive 決策路徑已移除；Quick、Deep、All、API 與 SQLite 結構仍保留。SDK 預設 Deep 以維持整合相容性，Demo 預設 Adaptive。舊 `adaptive_pipeline`、`mathematical_policy` 設定不再切換策略。
 >
-> **時間加權：** final_score = base_score × (1 + time_bonus / 100 × 2^(-age_days / time_half_life_days))。預設最大加權 10%、半衰期 30 天；age_days 相對於最新有日期的詞彙命中文件，未知日期不加分。明確指定日期範圍仍獨立優先，不把匯入日期視為事件日期。適用全部排序模式。
+> **時間加權：** final_score = base_score × (1 + time_bonus / 100 × 2^(-age_days / time_half_life_days))。預設最大加權 10%、半衰期 30 天；無明確區間的「最近」等查詢將時間加權加倍；age_days 相對於最新有日期的詞彙命中文件，未知日期不加分。明確指定日期範圍仍獨立優先，不把匯入日期視為事件日期。適用全部排序模式。
 >
 > **資訊價值：** 正規化相關性與星圖分數取最大值，佔 65%；文件優先級佔 25%，基礎 10%。少量候選若原始相關分數不到最高分的 15%，仍保留但標記 weak_lexical_ids，不作主要星圖種子。壓縮收益以估計字元節省與資訊損失衡量，核心文件最後壓縮及排除；實際 Prompt 仍由 tokenizer 驗證。上述係數為實驗預設，未經大規模校準。
 >
@@ -12,13 +12,15 @@
 >
 > 資訊增益估計 ΔI = U × (1 − 0.75 × C)，資訊密度 = ΔI / sqrt(文件字元數)。C 以相同來源組與完全相同有效發文時間內的原文逐行重疊位元組估算；部分重疊上限 0.5，只有相同標題及完整正文才算 1。不同日期、未知日期、不同來源不折減；不以標籤相似度推斷重複或事件等價。依增益調整萃取收益與容量不足時的排除順序，核心文件最後處理。容量足夠仍保留全文，不會因公式直接刪除低相關文件。未新增 LLM 呼叫。Trace 新增 coverage、exact_duplicate、information_gain、information_density、drop_order；Demo 提供可展開診斷。
 >
-> **Math.4 — 選用模糊星圖：** `fuzzy_weight => 0.0`（預設關閉；Demo 的「模糊星圖權重（%）」設 50 即 0.5）。僅 Adaptive 已命中的種子對 4–32 個純漢字的標籤或標題進行 bigram Jaccard 比對，最低相似度 0.6 且至少兩個非過度常見的共同 bigram。星圖邊權重取精確權重與 fuzzy_weight × Jaccard 的較大值。模糊貢獻只傳播一跳，維持精確實體限制、日期、來源及既有星圖配額；不模糊匹配英數貨號，不額外呼叫 LLM。索引有 50,000 項上限，每個種子有 10,000 次比對/遍歷預算，超出時回退精確星圖。權重 0 不建立模糊索引；若初始檢索零命中則無模糊種子。文字相似不等於語意等價，建議使用正確且一致的專業名詞、產品名稱及標籤。
+> **Math.4 — 模糊星圖（Math.5 起預設啟用）：** `fuzzy_weight => 0.5`（Demo 預設 50%；設 0 可停用）。僅 Adaptive 已命中的種子對 4–32 個純漢字的標籤或標題進行 bigram Jaccard 比對，最低相似度 0.6 且至少兩個非過度常見的共同 bigram。星圖邊權重取精確權重與 fuzzy_weight × Jaccard 的較大值。模糊貢獻只傳播一跳，維持精確實體限制、日期、來源及既有星圖配額；不模糊匹配英數貨號，不額外呼叫 LLM。索引有 50,000 項上限，每個種子有 10,000 次比對/遍歷預算，超出時回退精確星圖。權重 0 不建立模糊索引；若初始檢索零命中則無模糊種子。文字相似不等於語意等價，建議使用正確且一致的專業名詞、產品名稱及標籤。
 >
-> **快速測試：** 將此分支 `PureRAG.php`、`demo.php` 放同一目錄，執行 `php -S 127.0.0.1:8000`，開啟 `http://127.0.0.1:8000/demo.php`。可拖曳批次匯入 UTF-8 TXT、MD、Wiki、CSV、TSV、JSON、LOG、HTML、XML，每檔一篇，單檔 5 MiB、每批 500 檔，仍受伺服器限制。AI 可補齊 Metadata；使用檔名作標題可省一次模型呼叫。API 錯誤時停止，不自動重試。
+> **Math.5 — 自動時間區間：** 預設啟用，直接以自然語言詢問「本月有哪些獎勵案？」即可。PHP 在候選排序前解析繁體中文相對日期、西元／民國日期與常見區間，優先採用宿主傳入的 `current_time`，否則依 `auto_time_timezone`（預設 Asia/Taipei）計算。日期條件傳至 Query Planner、語意挑選、閱讀與回答，不另外呼叫 LLM。自動保留期內候選與最多三篇跨期補充（仍受候選上限限制）；完全沒有期內命中時退回一般排名。明確指定期間優先，「目前有效」與「目前缺貨狀態」不硬切日期。
 >
-> Adaptive 需要 llama.cpp 原生 tokenizer API，不支援時保留 Deep 回退。直接使用 SDK：`reading_mode => 'adaptive'`。本分支仍以 PHP 8.5 為目標，不適用於舊 DokuWiki PHP。版本變更使舊簽署的對話 Context 失效，應重新檢索。
+> **快速測試：** 將 `PureRAG.php`、`demo.php` 放同一目錄，執行 `php -S 127.0.0.1:8000`，開啟 `http://127.0.0.1:8000/demo.php`。可拖曳批次匯入 UTF-8 TXT、MD、Wiki、CSV、TSV、JSON、LOG、HTML、XML，每檔一篇，單檔 5 MiB、每批 500 檔，仍受伺服器限制。AI 可補齊 Metadata；使用檔名作標題可省一次模型呼叫。API 錯誤時停止，不自動重試。
 >
-> 以下原專案說明保留 Alpha.11 的歷史設計資訊；若與本分支上述說明衝突，以本分支說明為準。
+> Adaptive 需要 llama.cpp 原生 tokenizer API，不支援時保留 Deep 回退。直接使用 SDK：`reading_mode => 'adaptive'`。本版仍以 PHP 8.5 為目標，不適用於舊 DokuWiki PHP。版本變更使舊簽署的對話 Context 失效，應重新檢索。
+>
+> 以下原專案說明保留 Alpha.11 的歷史設計資訊；若與上述說明衝突，以本版說明為準。
 
 **讓小型語言模型也能有效利用自己的知識庫。**
 
@@ -26,7 +28,7 @@
 
 *An LLM-assisted, document-centric RAG engine designed for local and smaller language models. No embeddings, vector database, or Composer required.*
 
-**目前版本：** SDK v0.1.0-alpha.11 · Web Demo v0.1.0-alpha.4
+**目前版本：** SDK v0.1.0-alpha.12-math.5 · Web Demo v0.1.0-alpha.9
 
 **[線上測試 / Live Demo](https://test2.ddmmbb.org/test/rag/PureRAG-2.php)** · [下載 PureRAG.php](https://raw.githubusercontent.com/ddmmbb-2/Pure-PHP-RAG-Engine/main/PureRAG.php) · [完整專案 ZIP](https://github.com/ddmmbb-2/Pure-PHP-RAG-Engine/archive/refs/heads/main.zip)
 
@@ -45,9 +47,11 @@ PureRAG 採用另一種思路：**以文件為檢索單位，由程式負責快�
 ```mermaid
 flowchart TD
     A["文件入庫：AI 標題、簡介、標籤、時間標籤"] --> B["保存索引與完整原文"]
-    Q["使用者問題"] --> C["LLM 問題分析"]
+    Q["使用者問題"] --> P["PHP 自動解析查詢期間"]
+    P --> C["LLM 問題分析"]
+    P --> E
     C --> D["基本關鍵字 100% / 廣域關鍵字 50%"]
-    B --> E["PHP 加權搜尋與排序"]
+    B --> E["PHP 加權搜尋、日期優先排序"]
     D --> E
     E --> F["候選文件列表（預設最多 50 篇）"]
     F --> G["LLM 語意挑選：標題、簡介、標籤、日期"]
@@ -77,7 +81,7 @@ LLM 將問題轉換為兩組搜尋詞：
 | 基本關鍵字 | 缺貨、缺品、斷貨 | 100% |
 | 廣域關鍵字 | 暫停供應、停止出貨、到貨延期、恢復供貨 | 50% |
 
-PHP 比對標籤、標題、簡介及完整內文，進行加權排序，必要時優先考慮指定日期範圍，將可能相關的文件交給 LLM。
+PHP 比對標籤、標題、簡介及完整內文，進行加權排序，依問題自動分析日期範圍並優先排序（也接受手動指定），將可能相關的文件交給 LLM。
 
 ### 3. 挑選：由 LLM 判斷語意相關性
 
@@ -153,6 +157,39 @@ print_r($result['references']);
 
 主要參數（皆可調整）：基本關鍵字 12 個、廣域關鍵字 24 個、廣域權重 0.5、候選文件 50 篇、單次原文閱讀 18,000 字元、最終 Context 24,000 字元。字元數不等於 token 數。
 
+### 自動時間區間 / Automatic time scope
+
+不必先操作日期選擇器。下列皆為一般問題（日期以宿主時間 2026-12-18 為例）：
+
+| 問題 | 自動區間／策略 |
+|---|---|
+| 本月獎勵案有哪些？ | 2026-12-01 ～ 2026-12-18 |
+| 上個月的公告 | 2026-11-01 ～ 2026-11-30 |
+| 最近兩週有哪些缺貨品項？ | 2026-12-05 ～ 2026-12-18 |
+| 115/12/03 發布的公告 | 2026-12-03 |
+| 最近有哪些公告？ | 增加新近文件權重，不強制日期區間 |
+| 目前還有哪些有效的制度？ | 保留歷史證據，由原文判斷有效性 |
+| 比較上個月與本月公告 | 多區間不任意合成單一硬限制 |
+
+```php
+$rag = new PureRAG([
+    // ... API 與資料庫設定
+    'auto_time_scope' => true,
+    'auto_time_timezone' => 'Asia/Taipei',
+    'auto_outside_date_limit' => 3,
+    'fuzzy_weight' => 0.5,
+]);
+$result = $rag->ask('本月有哪些獎勵案？');
+print_r($result['time_scope']);
+```
+
+- 自動時間由 PHP 計算；本週以星期一開始，本月／今年等目前期間計算至今日，最近 N 天包含今日。不修改 PHP 全域時區。
+- `current_time` 可由宿主在每次呼叫傳入，例如 `2026-12-18 10:00:00 +08:00`；`preferred_date_range`（含首尾）可覆蓋自然語言區間，`outside_date_limit` 可覆蓋跨期補充數。傳入 `auto_time_scope => false` 可停用，手動期間仍有效。
+- 日期是**發文／建立日期的排序偏好**，不是事件日期的硬性證明。宿主應將原始公告發布日映射到 `created_at`，而不是修改日或匯入日。若12月公告表揚11月活動，仍屬於12月發布的公告。舊公告未必代表現在仍有效。
+- SDK 的 `ask`、`getContext`、`search`、`searchByKeywords`、`extractEvidence` 回傳 `time_scope`，並保留 `date_priority`（排序時適用）。可讀取來源（auto/manual/inherited/none/disabled）、時間意圖、範圍、期內命中與候選數、跨期候選數、fallback。手動關鍵字 API 不重新解讀關鍵字文字；All 與直接萃取仍讀取供應文件而非按日期截斷。
+- 當宿主設定伺服器端 `context_secret`、`context_key` 並提供前一輪簽署的 `conversation_context`，同一主題 REUSE/EXPAND 可繼承期間；切換期間須重新搜尋。跨日、資料／權限範圍變更、舊版或遭竄改 Context 不重用。Demo 仍採歷史訊息重新搜尋，不保存簽署證據狀態。
+- Demo 顯示解析出的區間與候選數，手動日期留空即可；單篇新增文件可填原始發文日期，批次匯入仍使用資料庫建立日期（UTC）。時間語句目前以常見繁體中文與明確數字日期為主；日期不明確時不猜造單一期間。
+
 ### 自適應閱讀 / Adaptive mode
 
 既有預設 `deep` 不變。使用支援原生 tokenizer API 的 llama.cpp 時，可在 SDK 設定中啟用：
@@ -178,7 +215,7 @@ $rag = new PureRAG([
 - 容量來自同一 API 服務的 `/props`、`/slots`，以 `/apply-template`、`/tokenize` 計算完整 Prompt。生成上限 = 單一 Slot 容量 − 實際 Prompt tokens − 安全預留。若無法取得原生容量或初始 tokenizer 資訊，回退既有字元預算的深度閱讀並標記 fallback；並非所有 OpenAI 相容服務都支援這些原生端點。
 - `adaptive_stats` 提供原始與最終 Prompt tokens、全文／萃取數、生成上限及截斷診斷；`candidate_selection` 提供少量全選與補選診斷。
 
-不需要變更 SQLite 結構或重建 Metadata。既有 Web Demo 保留原預設深度閱讀；上述參數目前透過 SDK 使用。
+不需要變更 SQLite 結構或重建 Metadata。SDK 預設 Deep，Web Demo 預設 Adaptive。
 
 
 ### alpha.11：Adaptive Policy Pipeline
@@ -216,6 +253,6 @@ php -S 127.0.0.1:8000
 
 ## 開發狀態與授權 / Development & License
 
-目前為 Alpha 版本。alpha.9 已有 42 項模擬 transport 測試，可執行 `php PureRAG-alpha9-tests.php`；另保留 [原有測試](tests/) 及 [舊版應用程式說明](README-legacy.md)。alpha.10 新增 `php PureRAG-alpha10-tests.php`，涵蓋模擬原生 tokenizer、少量全選、跨候選上限補選、容量控制與超長文合併。alpha.11 新增 `php PureRAG-alpha11-tests.php` 測試自適應策略、精確查詢、圖譜擴散、閱讀順序及證據計數。模擬測試不代表真實模型的召回率或答案品質保證。
+目前為 Alpha 版本。alpha.9 已有 42 項模擬 transport 測試，可執行 `php PureRAG-alpha9-tests.php`；另保留 [原有測試](tests/) 及 [舊版應用程式說明](README-legacy.md)。alpha.10 新增 `php PureRAG-alpha10-tests.php`，涵蓋模擬原生 tokenizer、少量全選、跨候選上限補選、容量控制與超長文合併。alpha.11 新增 `php PureRAG-alpha11-tests.php` 測試自適應策略、精確查詢、圖譜擴散、閱讀順序及證據計數。Math.5 新增 `php tests/auto-time-test.php`：測試相對時間、民國日期、跨年／閏年、手動優先、跨期候選、兩層關鍵字、對話簽署、各閱讀模式與時區。模擬測試不代表真實模型的召回率或答案品質保證。
 
 本專案採用 [MIT License](LICENSE)，歡迎使用、修改與分享，也歡迎透過 [GitHub Issues](https://github.com/ddmmbb-2/Pure-PHP-RAG-Engine/issues) 提供實測案例及建議。

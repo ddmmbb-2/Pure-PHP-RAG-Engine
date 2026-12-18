@@ -27,3 +27,4 @@ jobs:
           php tests/conversation-test.php
           php tests/reading-test.php
           php tests/temporal-test.php
+          php tests/auto-time-test.php
